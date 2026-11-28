@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 
 ## [Unreleased]
 
+### Security
+
+- Picked from upstream v1.9.0 and v1.9.7 (aa00c421, 848f61ac): deleting pages or removing a link saves the file as one clean revision, so the removed page or link can no longer be recovered by cutting the file at an earlier revision. A signed PDF, or one with Adobe Reader usage rights, keeps the incremental save that leaves its signatures and rights valid. 刪除頁面或連結後，舊內容不再留在檔案裡。
+
 ### Fixed
 
 - Picked from upstream v1.9.3 (6de8c011): PDF creation, modification, link, attachment and signature dates are written in the Gregorian calendar on every Windows region setting. A region set to a non-Gregorian calendar, such as the Republic of China calendar, used to write years like 0115. The fork's saved editable-text record does the same. The date shown in a visible signature keeps the region's format. 地區設定改用民國曆等非西元曆時，PDF 內部日期仍以西元寫入。
