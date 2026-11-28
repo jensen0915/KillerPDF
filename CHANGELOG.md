@@ -4,7 +4,9 @@ All notable changes to KillerPDF are documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.91-office-ux.9] - 2026-11-28 (fork fix release)
+## [1.8.91-office-ux.10] - 2026-11-28 (fork fix release)
+
+1.8.91-office-ux.9 was tagged but never published: its release build failed the single-instance test that runs elevated on GitHub, which the pipe-owner fix below (28a85d49) resolves. Everything listed here ships in 1.8.91-office-ux.10. 1.8.91-office-ux.9 已打 tag 但沒有發佈，內容全部併入 1.8.91-office-ux.10。
 
 ### Security
 
