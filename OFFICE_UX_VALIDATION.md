@@ -122,6 +122,7 @@
   - 字型 CMap 串流：既有的 CMap 命名測試加上檢查 `/Type`、`/CMapName` 與 `/CIDSystemInfo`。xref 格式：新增測試確認增量存檔沿用原檔格式。
   - 刪除後整理成單一版本：被刪除頁面與連結的內容不再出現在存檔中，已簽章與有 `/Perms` (Reader 延伸權限) 的檔案維持增量存檔。
   - `killerpdf://`：原專案的位址檢查、網站信任與轉址測試通過。
+  - 開檔交接的 pipe 擁有者檢查：第一次推送 tag 時，GitHub 的建置在系統管理員權限下 `SilentClientIsDroppedAndTheNextOneIsServed` 失敗，本機一般權限沒有發現。原因是 .NET 的 `CurrentUserOnly` 在系統管理員權限下會拿 Administrators 比對擁有者；補挑原專案的後續修正 `28a85d49`，改為自己比對使用者 SID。
   - 可攜版設定檔：設定檔無法讀取時不會被覆寫的測試通過。
 - 4 個提交 (`31d728bf`、`319e8ac4`、`76979897`、`7925c049`) 各自取出後都能建置，應用程式與引擎測試全部通過。
 - 版本改為 1.8.91-office-ux.9 後，依 workflow 的 Test、Build portable EXE、Package 三個步驟在本機依序執行，全部成功：Release 設定的應用程式測試 549／549、引擎測試 1523／1523 通過，payload 416 個檔案、啟動檢查通過，`KillerPDF-Portable.exe` 約 75 MB，產品版本 1.8.91-office-ux.9。
