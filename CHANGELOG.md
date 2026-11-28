@@ -21,6 +21,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 - Picked from upstream v1.9.3 (99f7f190, #477): text fields with automatic font sizing save correctly and keep their original border and background. 自動字級的表單欄位正確存檔，並保留原本的框線與底色。
 - Picked from upstream v1.9.3 and v1.9.6 (8e8f0207, fc1242eb, 29e17eab, #455, #495): merging accepts popup comments whose parent does not link back to them, pages with a zero-size ArtBox, BleedBox or TrimBox such as Excel exports, and untagged PDFs merged into a tagged one, whose pages come in untagged. 合併 PDF 時接受更多種檔案，包含 Excel 匯出的 PDF。
 - Picked from upstream v1.9.3 (82f94f00, #474): filled Shapes rectangles keep their color and opacity when printed, as on screen. 填滿的矩形印出來與畫面一致。
+- Picked from upstream v1.9.0 and v1.9.5 (11c7acc2, 8d8c5792): a portable copy no longer replaces its settings file with a single entry when the file cannot be read for a moment, two portable copies sharing a data folder take turns writing it, and each write reaches the disk before it replaces the old file, so a power cut cannot empty it. A file that fails to open no longer appears in Recent. 可攜版設定檔不會因一時讀不到或斷電而遺失；開檔失敗的檔案不列入最近的檔案。
 
 ## [1.8.91-office-ux.8] - 2026-11-11 (fork fix release)
 

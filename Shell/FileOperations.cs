@@ -37,8 +37,8 @@ namespace KillerPDF
 
         private void OpenFile(string path)
         {
-            // Record real user files in the recent list (skips blank/new docs, which don't open a path).
-            if (!string.IsNullOrEmpty(path) && System.IO.File.Exists(path)) App.AddRecentFile(path);
+            // Recent gets the file once it has opened (FinishOpenFile), so a failed, refused or
+            // canceled open does not land there.
 
             // Files on UNC / network shares - notably the WSL \\wsl$ 9P filesystem - can hand
             // back partial reads, making the PDF parser see a truncated file ("Unexpected EOF").
@@ -233,6 +233,9 @@ namespace KillerPDF
             int pageCount = engineSession.Pages.Count;
             if (pageCount == 0)
                 throw new InvalidOperationException("The PDF contains no pages.");
+            // Only a real file the user opened, never a scan, import or blank document's name.
+            if (System.IO.Path.IsPathFullyQualified(displayPath) && System.IO.File.Exists(displayPath))
+                App.AddRecentFile(displayPath);
             _undoStack.Clear();
             _redoStack.Clear();
             // The map belongs to the previous document. Native rotations in a newly opened PDF
