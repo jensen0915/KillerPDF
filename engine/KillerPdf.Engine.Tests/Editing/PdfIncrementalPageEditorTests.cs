@@ -4154,12 +4154,38 @@ public sealed class PdfIncrementalPageEditorTests
             new PdfIncrementalUpdateBuilder(collapsedSource)
                 .ReplaceObject(collapsedReferences[0].ObjectNumber, collapsedPage)
                 .Build());
-        InvalidOperationException collapsedError = Assert.Throws<InvalidOperationException>(() =>
+        // A zero-area ArtBox, BleedBox or TrimBox is invalid, and ISO 32000 defaults an invalid one
+        // to the CropBox. Excel for Microsoft 365 writes /ArtBox [0 0 0 0] (#455), so the import
+        // drops the box instead of refusing the whole page.
+        PdfDocument merged = PdfDocument.Open(
             new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().Build()))
                 .AddImportedPage(collapsedSource, 0)
                 .Build());
-        Assert.Contains("/ArtBox value is a collapsed rectangle",
-            collapsedError.Message, StringComparison.Ordinal);
+        (_, _, PdfDictionary[] mergedPages) = FlatPages(merged);
+        Assert.False(mergedPages[^1].ContainsKey(Name("ArtBox")));
+
+        foreach (string boxName in new[] { "ArtBox", "BleedBox", "TrimBox" })
+        {
+            PdfDocument zeroSource = PdfDocument.Open(new PdfDocumentBuilder()
+                .AddBlankPage(200, 300)
+                .Build());
+            (_, PdfIndirectReference[] zeroReferences, PdfDictionary[] zeroPages) =
+                FlatPages(zeroSource);
+            PdfDictionary zeroPage = new(zeroPages[0].Append(
+                new KeyValuePair<PdfName, PdfObject>(Name(boxName), new PdfArray([
+                    new PdfInteger(0), new PdfInteger(0),
+                    new PdfInteger(0), new PdfInteger(0)
+                ]))));
+            zeroSource = PdfDocument.Open(new PdfIncrementalUpdateBuilder(zeroSource)
+                .ReplaceObject(zeroReferences[0].ObjectNumber, zeroPage)
+                .Build());
+            PdfDocument zeroMerged = PdfDocument.Open(
+                new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().Build()))
+                    .AddImportedPage(zeroSource, 0)
+                    .Build());
+            (_, _, PdfDictionary[] zeroMergedPages) = FlatPages(zeroMerged);
+            Assert.False(zeroMergedPages[^1].ContainsKey(Name(boxName)));
+        }
     }
 
     [Fact]
@@ -4349,6 +4375,32 @@ public sealed class PdfIncrementalPageEditorTests
 
         Assert.Contains("/LastModified value is not a valid PDF date string",
             error.Message, StringComparison.Ordinal);
+    }
+
+    // ISO 32000-1 7.9.4: the apostrophe after the offset hours is only present with them, and the minutes only after it.
+    [Theory]
+    [InlineData("D:20260824120000+07")]
+    [InlineData("D:20260824120000+07'")]
+    [InlineData("D:20260824120000-03'")]
+    public void Build_AcceptsImportedPdfDatesWithAnHourOnlyOffset(string date)
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage(200, 300)
+            .Build());
+        (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(source);
+        PdfDictionary datedPage = new(pages[0].Append(
+            new KeyValuePair<PdfName, PdfObject>(Name("LastModified"),
+                new PdfString(Encoding.ASCII.GetBytes(date), PdfStringForm.Literal))));
+        source = PdfDocument.Open(new PdfIncrementalUpdateBuilder(source)
+            .ReplaceObject(references[0].ObjectNumber, datedPage)
+            .Build());
+
+        PdfDocument merged = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().Build()))
+                .AddImportedPage(source, 0)
+                .Build());
+
+        Assert.Equal(1, PdfDocumentInformation.Read(merged).PageCount);
     }
 
     [Fact]
@@ -4685,7 +4737,7 @@ public sealed class PdfIncrementalPageEditorTests
     }
 
     [Fact]
-    public void Build_RejectsImportedPopupWhoseParentDoesNotLinkBack()
+    public void Build_ImportsPopupWhoseMarkupParentHasNoOptionalPopupLink()
     {
         PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
             .AddBlankPage(200, 300)
@@ -4694,7 +4746,7 @@ public sealed class PdfIncrementalPageEditorTests
         var update = new PdfIncrementalUpdateBuilder(source);
         PdfIndirectReference markup = update.AddObject(new PdfDictionary([
             new(Name("Type"), Name("Annot")),
-            new(Name("Subtype"), Name("Text")),
+            new(Name("Subtype"), Name("Circle")),
             new(Name("Rect"), new PdfArray([
                 new PdfInteger(0), new PdfInteger(0),
                 new PdfInteger(10), new PdfInteger(10)
@@ -4711,21 +4763,88 @@ public sealed class PdfIncrementalPageEditorTests
             new(Name("P"), references[0]),
             new(Name("Parent"), markup)
         ]));
-        PdfDocument malformed = PdfDocument.Open(update
+        PdfDocument withoutBacklink = PdfDocument.Open(update
             .ReplaceObject(references[0].ObjectNumber,
                 new PdfDictionary(pages[0].Append(
                     new KeyValuePair<PdfName, PdfObject>(Name("Annots"),
                         new PdfArray([popup, markup])))))
             .Build());
 
-        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
-            new PdfIncrementalPageEditor(
+        PdfDocument imported = PdfDocument.Open(new PdfIncrementalPageEditor(
                 PdfDocument.Open(new PdfDocumentBuilder().Build()))
-                .AddImportedPage(malformed, 0)
+                .AddImportedPage(withoutBacklink, 0)
                 .Build());
 
-        Assert.Contains("popup /Parent does not link back through /Popup",
-            error.Message, StringComparison.Ordinal);
+        (_, _, PdfDictionary[] importedPages) = FlatPages(imported);
+        PdfArray annotations = Assert.IsType<PdfArray>(importedPages[0][Name("Annots")]);
+        Assert.Equal(2, annotations.Count);
+        PdfDictionary importedPopup = ResolveDictionary(imported,
+            Assert.IsType<PdfIndirectReference>(annotations[0]));
+        PdfIndirectReference importedMarkupReference = Assert.IsType<PdfIndirectReference>(
+            annotations[1]);
+        PdfDictionary importedMarkup = ResolveDictionary(imported, importedMarkupReference);
+        Assert.Equal("Popup", Assert.IsType<PdfName>(importedPopup[Name("Subtype")]).ValueAsLatin1());
+        Assert.Equal("Circle", Assert.IsType<PdfName>(importedMarkup[Name("Subtype")]).ValueAsLatin1());
+        PdfIndirectReference importedParent = Assert.IsType<PdfIndirectReference>(
+            importedPopup[Name("Parent")]);
+        Assert.Equal(importedMarkupReference.ObjectNumber, importedParent.ObjectNumber);
+        Assert.Equal(importedMarkupReference.Generation, importedParent.Generation);
+        Assert.False(importedMarkup.ContainsKey(Name("Popup")));
+    }
+
+    [Theory]
+    [InlineData("NullBacklink", "popup /Parent does not link back through /Popup")]
+    [InlineData("MalformedBacklink", "popup /Parent does not link back through /Popup")]
+    [InlineData("DirectBacklink", "popup /Parent does not link back through /Popup")]
+    [InlineData("ConflictingBacklink", "popup /Parent does not link back through /Popup")]
+    [InlineData("MissingParent", "popup annotation has no indirect /Parent dictionary")]
+    [InlineData("NullParent", "popup annotation has no indirect /Parent dictionary")]
+    [InlineData("UnregisteredParent", "popup /Parent is not registered on the imported page")]
+    [InlineData("NonmarkupParent", "popup /Parent is not a markup annotation")]
+    public void Build_RejectsImportedPopupWithInvalidOwnership(string scenario, string expectedMessage)
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage().Build());
+        (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(source);
+        var update = new PdfIncrementalUpdateBuilder(source);
+        PdfIndirectReference markup = update.ReserveObject();
+        PdfIndirectReference popup = update.ReserveObject();
+        PdfArray rectangle = new([new PdfInteger(0), new PdfInteger(0),
+            new PdfInteger(10), new PdfInteger(10)]);
+        var popupEntries = new List<KeyValuePair<PdfName, PdfObject>>([
+            new(Name("Type"), Name("Annot")),
+            new(Name("Subtype"), Name("Popup")),
+            new(Name("Rect"), rectangle)
+        ]);
+        if (scenario != "MissingParent")
+            popupEntries.Add(new(Name("Parent"), scenario == "NullParent" ? PdfNull.Instance : markup));
+        var popupDictionary = new PdfDictionary(popupEntries);
+        update.SetObject(popup, popupDictionary);
+        var markupEntries = new List<KeyValuePair<PdfName, PdfObject>>([
+            new(Name("Type"), Name("Annot")),
+            new(Name("Subtype"), Name(scenario == "NonmarkupParent" ? "Link" : "Circle")),
+            new(Name("Rect"), rectangle)
+        ]);
+        PdfObject? backlink = scenario switch
+        {
+            "NullBacklink" => PdfNull.Instance,
+            "MalformedBacklink" => new PdfInteger(7),
+            "DirectBacklink" => popupDictionary,
+            "ConflictingBacklink" => update.AddObject(popupDictionary),
+            _ => null
+        };
+        if (backlink is not null)
+            markupEntries.Add(new(Name("Popup"), backlink));
+        update.SetObject(markup, new PdfDictionary(markupEntries));
+        PdfArray annotations = scenario == "UnregisteredParent" ? new([popup]) : new([popup, markup]);
+        PdfDocument invalid = PdfDocument.Open(update.ReplaceObject(references[0].ObjectNumber,
+            new PdfDictionary(pages[0].Append(new KeyValuePair<PdfName, PdfObject>(
+                Name("Annots"), annotations)))).Build());
+
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
+            new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().Build()))
+                .AddImportedPage(invalid, 0).Build());
+
+        Assert.Contains(expectedMessage, error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -8209,6 +8328,24 @@ public sealed class PdfIncrementalPageEditorTests
                 .Build());
         Assert.Contains("contains malformed UTF-8 text",
             malformedError.Message, StringComparison.Ordinal);
+    }
+
+    // ISO 32000-1 14.9.2.1: an empty language identifier means the language is unknown.
+    [Fact]
+    public void CompleteDocumentImports_AcceptEmptyLanguageIdentifiers()
+    {
+        PdfDocument source = PdfDocument.Open(RawPdfFixtures.RawPdf(
+            "<< /Type /Catalog /Pages 2 0 R /Lang () >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+            "<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /P 3 0 R /Lang () >>"));
+
+        PdfDocument merged = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage().Build()))
+                .AddImportedDocument(source)
+                .Build());
+
+        Assert.Equal(2, PdfDocumentInformation.Read(merged).PageCount);
     }
 
     [Fact]

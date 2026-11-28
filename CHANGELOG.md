@@ -4,6 +4,18 @@ All notable changes to KillerPDF are documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Picked from upstream v1.9.3 (6de8c011): PDF creation, modification, link, attachment and signature dates are written in the Gregorian calendar on every Windows region setting. A region set to a non-Gregorian calendar, such as the Republic of China calendar, used to write years like 0115. The fork's saved editable-text record does the same. The date shown in a visible signature keeps the region's format. 地區設定改用民國曆等非西元曆時，PDF 內部日期仍以西元寫入。
+- Picked from upstream v1.9.6 (c62d690d): PDF dates whose time zone gives hours only, such as `+08`, are accepted instead of being refused when pages are merged or comments added. 接受時區只寫到小時的 PDF 日期。
+- Picked from upstream v1.9.7 (d2d346b2, #532, thanks @andretorresdg): editing and merging accept a PDF whose language is set but empty, which means the language is unknown. 語言欄位為空字串的 PDF 可以編輯與合併。
+- Picked from upstream v1.9.3 (1fd77ac4): text KillerPDF adds opens in Adobe Reader and Acrobat more reliably. Each embedded font's encoding CMap stream now names itself and its character collection in its stream dictionary, as the CMap body already did; Acrobat can reject a font without them. An incremental save also continues the cross-reference format the file already uses, so a PDF with a cross-reference stream no longer gets a classic table appended, a mixed chain Acrobat can refuse. 新增的文字在 Adobe 中更可靠：字型 CMap 串流補上名稱與字元集，增量存檔沿用原檔的 xref 格式。
+- Picked from upstream v1.9.3 (99f7f190, #477): text fields with automatic font sizing save correctly and keep their original border and background. 自動字級的表單欄位正確存檔，並保留原本的框線與底色。
+- Picked from upstream v1.9.3 and v1.9.6 (8e8f0207, fc1242eb, 29e17eab, #455, #495): merging accepts popup comments whose parent does not link back to them, pages with a zero-size ArtBox, BleedBox or TrimBox such as Excel exports, and untagged PDFs merged into a tagged one, whose pages come in untagged. 合併 PDF 時接受更多種檔案，包含 Excel 匯出的 PDF。
+- Picked from upstream v1.9.3 (82f94f00, #474): filled Shapes rectangles keep their color and opacity when printed, as on screen. 填滿的矩形印出來與畫面一致。
+
 ## [1.8.91-office-ux.8] - 2026-11-11 (fork fix release)
 
 ### Removed
