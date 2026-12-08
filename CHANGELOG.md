@@ -4,6 +4,17 @@ All notable changes to KillerPDF are documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- Picked from upstream v1.9.5 and v1.9.6 (065c7014, pipe part; 28a85d49): a second launch sends its file only to a single-instance pipe owned by the signed-in user. The pipe's owner is set to the user even when KillerPDF runs as administrator, and the sender checks it, so another account on the same PC that created the pipe name first no longer receives the paths and links this user opens. 開檔只送給本人建立的管道。
+
+### Fixed
+
+- Picked from upstream v1.9.3 (6de8c011): PDF dates are written in the Gregorian calendar on every Windows region setting. With Windows set to the Republic of China calendar, document, annotation, link and attachment dates came out as `D:115…`, which readers cannot parse. The digital signature date and the fork's own editable-text record get the same fix, and a visible signature's `{date}` now reads `2026-12-08 10:00` on every region setting. PDF 日期在中華民國曆設定下也寫成西元年。
+- Picked from upstream v1.9.6 (fc1242eb, #455): merging, inserting or importing pages from PDFs that Excel for Microsoft 365 exports no longer fails on their zero-size `/ArtBox`; a zero-width or zero-height ArtBox, BleedBox or TrimBox is dropped and the page falls back to its CropBox. Excel 匯出的 PDF 可以合併。
+
 ## [1.8.91-office-ux.8] - 2026-11-11 (fork fix release)
 
 ### Removed
