@@ -32,6 +32,9 @@
     <Compile Include="..\Services\TextRunService.cs" Link="Services\TextRunService.cs" />
     <Compile Include="..\Services\TextEntryPlaceholder.cs" Link="Services\TextEntryPlaceholder.cs" />
     <Compile Include="..\Services\ProtocolRegistrar.cs" Link="Services\ProtocolRegistrar.cs" />
+    <Compile Include="..\Services\PublicAddressGuard.cs" Link="Services\PublicAddressGuard.cs" />
+    <Compile Include="..\Services\BrowserHostTrust.cs" Link="Services\BrowserHostTrust.cs" />
+    <Compile Include="..\Services\BrowserRedirects.cs" Link="Services\BrowserRedirects.cs" />
     <Compile Include="..\Services\PerspectiveWarp.cs" Link="Services\PerspectiveWarp.cs" />
     <Compile Include="..\Services\PdfFontStyle.cs" Link="Services\PdfFontStyle.cs" />
     <Compile Include="..\Services\PdfBurn.cs" Link="Services\PdfBurn.cs" />

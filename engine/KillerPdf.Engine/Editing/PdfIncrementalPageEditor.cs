@@ -3138,9 +3138,9 @@ public sealed class PdfIncrementalPageEditor
                 field, QuaddingName, 0, 2, fieldName)
         };
         (double existingFontSize, PdfRgbColor textColor) = TextDefaultAppearance(field, form, fieldName);
-        double fontSize = pending.FontSize ?? existingFontSize;
+        double requestedFontSize = pending.FontSize ?? existingFontSize;
         PdfString? overriddenAppearance = pending.FontSize.HasValue
-            ? OverrideDefaultAppearance(field, form, fieldName, fontSize)
+            ? OverrideDefaultAppearance(field, form, fieldName, requestedFontSize)
             : null;
         var widgets = new List<(PdfIndirectReference Reference, PdfDictionary Dictionary)>();
         Collect(fieldReference, field, 0);
@@ -3155,6 +3155,14 @@ public sealed class PdfIncrementalPageEditor
                 widget, textColor, fieldName);
             if (pending.HasBackgroundColor)
                 style = style with { BackgroundColor = pending.BackgroundColor };
+            double fontSize = requestedFontSize;
+            if (fontSize == 0)
+            {
+                // Resolve the automatic setting for this widget without replacing its /DA.
+                fontSize = Math.Min(height * 0.62, options.Multiline ? 11.5 : 15);
+                if (options.Comb && options.MaximumLength is { } maximumLength)
+                    fontSize = Math.Min(fontSize, width / maximumLength / 0.55);
+            }
             byte[] authored = new PdfDocumentBuilder()
                 .AddBlankPage(Math.Max(1, width), Math.Max(1, height))
                 .AddTextField(0, "field", 0, 0, width, height, pending.Value,
@@ -3472,7 +3480,7 @@ public sealed class PdfIncrementalPageEditor
             if (tokens[index] == "Tf" && index >= 1
                 && double.TryParse(tokens[index - 1], System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out double parsedSize)
-                && double.IsFinite(parsedSize) && parsedSize > 0)
+                && double.IsFinite(parsedSize) && parsedSize >= 0)
                 size = parsedSize;
             if (tokens[index] == "rg" && index >= 3
                 && TryUnit(tokens[index - 3], out double red)
@@ -3509,8 +3517,8 @@ public sealed class PdfIncrementalPageEditor
     private PdfFormFieldAppearanceStyle ExistingAppearanceStyle(
         PdfDictionary widget, PdfRgbColor textColor, string fieldName)
     {
-        PdfRgbColor? background = new PdfRgbColor(1, 1, 1);
-        PdfRgbColor? border = new PdfRgbColor(0, 0, 0);
+        PdfRgbColor? background = null;
+        PdfRgbColor? border = null;
         if (widget.TryGetValue(AppearanceCharacteristicsName, out PdfObject? mkValue))
         {
             PdfDictionary mk = ResolveDictionary(
@@ -9902,7 +9910,8 @@ public sealed class PdfIncrementalPageEditor
                 $"{description} is not a string or resolves to null.");
         string language = PdfUnicodeEncoding.DecodeTextString(
             text.Bytes.Span, description);
-        if (!PdfLanguageTag.IsValid(language))
+        // ISO 32000-1 14.9.2.1: an empty language identifier means the language is unknown.
+        if (language.Length != 0 && !PdfLanguageTag.IsValid(language))
             throw new InvalidOperationException(
                 $"{description} is not a valid BCP 47 language tag.");
     }
@@ -10975,10 +10984,12 @@ public sealed class PdfIncrementalPageEditor
         Dictionary<PdfImage, PdfIndirectReference> images)
     {
         PdfPageTreeEntry source = state.ImportedEntry!;
+        bool sourceIsTagged = state.ImportedTree!.Catalog.ContainsKey(StructTreeRootName);
         var entries = source.Dictionary
             .Where(entry => !entry.Key.Equals(ParentName)
                 && !InheritableNames.Contains(entry.Key)
                 && !(state.RemoveThumbnail && entry.Key.Equals(ThumbnailName))
+                && !(entry.Key.Equals(StructParentsName) && !sourceIsTagged)
                 && !IsZeroAreaProductionBox(state.ImportedDocument!, entry.Key, entry.Value))
             .Select(entry => entry.Key.Equals(Name("Contents"))
                 ? new KeyValuePair<PdfName, PdfObject>(
@@ -14975,13 +14986,13 @@ public sealed class PdfIncrementalPageEditor
                     or "Widget" or "PrinterMark" or "TrapNet")
                 throw new InvalidOperationException(
                     $"{description} popup /Parent is not a markup annotation.");
-            if (annotationReference is null
-                || !parentDictionary.TryGetValue(Name("Popup"), out PdfObject? parentPopup)
+            if (parentDictionary.TryGetValue(Name("Popup"), out PdfObject? parentPopup)
+                && (annotationReference is null
                 || ResolveCatalogWithIdentity(document, parentPopup,
                     $"{description} parent /Popup value").FinalReference
                     is not PdfIndirectReference parentPopupReference
                 || parentPopupReference.ObjectNumber != annotationReference.ObjectNumber
-                || parentPopupReference.Generation != annotationReference.Generation)
+                || parentPopupReference.Generation != annotationReference.Generation))
                 throw new InvalidOperationException(
                     $"{description} popup /Parent does not link back through /Popup.");
             if (annotation.TryGetValue(Name("Open"), out PdfObject? popupOpen)

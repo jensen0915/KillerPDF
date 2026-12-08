@@ -51,8 +51,12 @@ internal static class AppDataPaths
     {
         if (PortableRoot is null) return;
         lock (SettingsGate)
+        using (AcrossProcesses())
         {
-            Dictionary<string, string> settings = ReadSettings();
+            // A file that exists but cannot be read right now (half written by another copy,
+            // locked, or damaged) is left alone rather than replaced by a one-entry file.
+            Dictionary<string, string>? settings = TryReadSettings();
+            if (settings is null) return;
             settings[name] = value;
             WriteSettings(settings);
         }
@@ -62,30 +66,77 @@ internal static class AppDataPaths
     {
         if (PortableRoot is null) return;
         lock (SettingsGate)
+        using (AcrossProcesses())
         {
-            Dictionary<string, string> settings = ReadSettings();
-            if (!settings.Remove(name)) return;
+            Dictionary<string, string>? settings = TryReadSettings();
+            if (settings is null || !settings.Remove(name)) return;
             WriteSettings(settings);
         }
     }
 
-    private static Dictionary<string, string> ReadSettings()
+    // Two portable copies sharing one data folder would otherwise each read, change and write the
+    // file, and the later write would drop the other's change. The mutex is named for the file, so
+    // copies in different folders never wait on each other. A copy that died holding it leaves it
+    // abandoned, which still hands it over.
+    private static IDisposable AcrossProcesses()
     {
+        byte[] hash = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(SettingsFile).ToUpperInvariant()));
+        var mutex = new Mutex(false, @"Local\KillerPDF.Settings." + Convert.ToHexString(hash, 0, 16));
+        bool held;
+        try { held = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
+        catch (AbandonedMutexException) { held = true; }
+        return new MutexRelease(mutex, held);
+    }
+
+    private sealed class MutexRelease(Mutex mutex, bool held) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (held) mutex.ReleaseMutex();
+            mutex.Dispose();
+        }
+    }
+
+    private static Dictionary<string, string> ReadSettings() =>
+        TryReadSettings() ?? new Dictionary<string, string>(StringComparer.Ordinal);
+
+    // Null means the file is there but could not be read as settings, which is different from
+    // there being no settings yet.
+    private static Dictionary<string, string>? TryReadSettings()
+    {
+        if (!File.Exists(SettingsFile)) return new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
-            if (!File.Exists(SettingsFile)) return new(StringComparer.Ordinal);
-            return JsonSerializer.Deserialize<Dictionary<string, string>>(
-                    File.ReadAllText(SettingsFile))
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(SettingsFile))
                 ?? new Dictionary<string, string>(StringComparer.Ordinal);
         }
-        catch { return new Dictionary<string, string>(StringComparer.Ordinal); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
     }
 
     private static void WriteSettings(Dictionary<string, string> settings)
     {
         Directory.CreateDirectory(UserRoot);
-        string temporary = SettingsFile + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(settings, JsonOptions));
-        File.Move(temporary, SettingsFile, overwrite: true);
+        // A unique temp name keeps two portable copies that share a data folder from racing on
+        // the same intermediate file; the move itself is atomic.
+        string temporary = SettingsFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            // Flushed to the disk before the move, so a power cut cannot leave an empty file in
+            // place of the settings.
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(settings, JsonOptions)));
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, SettingsFile, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+        }
     }
 }

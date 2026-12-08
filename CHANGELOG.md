@@ -10,14 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 
 - A `{rocdate}` placeholder for a visible digital signature's text: it shows the signing time with the Republic of China year, `115/12/08 10:00`, in the same form as the office date tool's ROC option. The Traditional Chinese default text uses it; `{date}` still gives `2026-12-08 10:00`. The signing time recorded inside the PDF stays Gregorian, as the PDF format requires. 簽章外觀可顯示民國日期。
 
-### Security
-
-- Picked from upstream v1.9.5 and v1.9.6 (065c7014, pipe part; 28a85d49): a second launch sends its file only to a single-instance pipe owned by the signed-in user. The pipe's owner is set to the user even when KillerPDF runs as administrator, and the sender checks it, so another account on the same PC that created the pipe name first no longer receives the paths and links this user opens. 開檔只送給本人建立的管道。
-
 ### Fixed
 
-- Picked from upstream v1.9.3 (6de8c011): PDF dates are written in the Gregorian calendar on every Windows region setting. With Windows set to the Republic of China calendar, document, annotation, link and attachment dates came out as `D:115…`, which readers cannot parse. The digital signature date and the fork's own editable-text record get the same fix, and a visible signature's `{date}` now reads `2026-12-08 10:00` on every region setting. PDF 日期在中華民國曆設定下也寫成西元年。
-- Picked from upstream v1.9.6 (fc1242eb, #455): merging, inserting or importing pages from PDFs that Excel for Microsoft 365 exports no longer fails on their zero-size `/ArtBox`; a zero-width or zero-height ArtBox, BleedBox or TrimBox is dropped and the page falls back to its CropBox. Excel 匯出的 PDF 可以合併。
 - The default text of a visible digital signature shows on four lines (signer, date, reason, location) in every language, and the page-copy and print-preview error messages put the error on its own line. XAML folded the line breaks in these three strings into spaces because they did not preserve whitespace. 簽名文字預設值恢復分行。
 - A visible digital signature's text no longer turns Chinese and other non-Latin characters into question marks. The engine drew it in the standard Helvetica font, which only has Latin-1; text beyond Latin-1 is now embedded as a subset of the default text font (新細明體 in a Traditional Chinese setup), the same way added text is, and Latin-only text keeps Helvetica. If no installed font has a character, signing stops with a warning instead of producing a signature with boxes. 簽章外觀的中文不再變成問號。
 
@@ -28,6 +22,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 ### Changed
 
 - Links and bug reports point to this fork. The About card's KillerPDF wordmark and version open this fork's repository and release, and the Portable-mode install button opens this fork's latest release; the original project stays linked as credit from the About tagline, the window footer and the installer. The crash dialog's "Report on GitHub" opens an issue on this fork, and a new "Report by Email" button starts an email to jensen0915@gmail.com with the version, Windows version and error summary. Reports opened from those two buttons replace the user's profile folder in paths with `%USERPROFILE%`. 連結與錯誤回報改到本分支，錯誤視窗新增寄信回報。
+
+## [1.8.91-office-ux.10] - 2026-11-28 (fork fix release)
+
+1.8.91-office-ux.9 was tagged but never published: its release build failed the single-instance test that runs elevated on GitHub, which the pipe-owner fix below (28a85d49) resolves. Everything listed here ships in 1.8.91-office-ux.10. 1.8.91-office-ux.9 已打 tag 但沒有發佈，內容全部併入 1.8.91-office-ux.10。
+
+### Security
+
+- Picked from upstream v1.9.0 and v1.9.7 (aa00c421, 848f61ac): deleting pages or removing a link saves the file as one clean revision, so the removed page or link can no longer be recovered by cutting the file at an earlier revision. A signed PDF, or one with Adobe Reader usage rights, keeps the incremental save that leaves its signatures and rights valid. 刪除頁面或連結後，舊內容不再留在檔案裡。
+- Picked from upstream v1.9.5 and v1.9.7 (065c7014, 66106d86, 86611770, c5ee5379, 669a5751): before it downloads a PDF a website sent with a `killerpdf://` link, KillerPDF names the site and asks, and "Always open PDFs from this site" skips the question for that site from then on. The download connects only to public internet addresses and never through a proxy, a redirect to another site asks again, and a redirect off HTTPS stops the download. A PDF on an intranet site, or on a network that only reaches the internet through a proxy, can no longer be opened this way. 網頁連結開啟 PDF 前先詢問網站，且只連線到公開網路。
+- Picked from upstream v1.9.5 and v1.9.6 (065c7014, 28a85d49): the single-instance pipe is owned by the signed-in user even when KillerPDF runs elevated, and a second launch only hands its file to a pipe that user owns. The sender compares the owner with the user's own SID, because .NET's built-in check compares it with an elevated token's owner, Administrators, and refused every forward when KillerPDF ran as administrator. OCR languages download from fixed commits of the Tesseract data repositories instead of their main branch. 開檔交接只送給同一使用者擁有的視窗；OCR 語言資料改從固定版本下載。
+
+### Fixed
+
+- Picked from upstream v1.9.3 (6de8c011): PDF creation, modification, link, attachment and signature dates are written in the Gregorian calendar on every Windows region setting. A region set to a non-Gregorian calendar, such as the Republic of China calendar, used to write years like 0115. The fork's saved editable-text record does the same. The date shown in a visible signature keeps the region's format. 地區設定改用民國曆等非西元曆時，PDF 內部日期仍以西元寫入。
+- Picked from upstream v1.9.6 (c62d690d): PDF dates whose time zone gives hours only, such as `+08`, are accepted instead of being refused when pages are merged or comments added. 接受時區只寫到小時的 PDF 日期。
+- Picked from upstream v1.9.7 (d2d346b2, #532, thanks @andretorresdg): editing and merging accept a PDF whose language is set but empty, which means the language is unknown. 語言欄位為空字串的 PDF 可以編輯與合併。
+- Picked from upstream v1.9.3 (1fd77ac4): text KillerPDF adds opens in Adobe Reader and Acrobat more reliably. Each embedded font's encoding CMap stream now names itself and its character collection in its stream dictionary, as the CMap body already did; Acrobat can reject a font without them. An incremental save also continues the cross-reference format the file already uses, so a PDF with a cross-reference stream no longer gets a classic table appended, a mixed chain Acrobat can refuse. 新增的文字在 Adobe 中更可靠：字型 CMap 串流補上名稱與字元集，增量存檔沿用原檔的 xref 格式。
+- Picked from upstream v1.9.3 (99f7f190, #477): text fields with automatic font sizing save correctly and keep their original border and background. 自動字級的表單欄位正確存檔，並保留原本的框線與底色。
+- Picked from upstream v1.9.3 and v1.9.6 (8e8f0207, fc1242eb, 29e17eab, #455, #495): merging accepts popup comments whose parent does not link back to them, pages with a zero-size ArtBox, BleedBox or TrimBox such as Excel exports, and untagged PDFs merged into a tagged one, whose pages come in untagged. 合併 PDF 時接受更多種檔案，包含 Excel 匯出的 PDF。
+- Picked from upstream v1.9.3 (82f94f00, #474): filled Shapes rectangles keep their color and opacity when printed, as on screen. 填滿的矩形印出來與畫面一致。
+- Picked from upstream v1.9.0 and v1.9.5 (11c7acc2, 8d8c5792): a portable copy no longer replaces its settings file with a single entry when the file cannot be read for a moment, two portable copies sharing a data folder take turns writing it, and each write reaches the disk before it replaces the old file, so a power cut cannot empty it. A file that fails to open no longer appears in Recent. 可攜版設定檔不會因一時讀不到或斷電而遺失；開檔失敗的檔案不列入最近的檔案。
 
 ## [1.8.91-office-ux.8] - 2026-11-11 (fork fix release)
 

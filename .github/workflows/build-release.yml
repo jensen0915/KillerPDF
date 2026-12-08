@@ -120,8 +120,8 @@ jobs:
               Single portable EXE with its own .NET runtime; download and run. It is not code-signed, so SmartScreen may warn on first run.
             - `KillerPDF-*-src.zip`：對應原始碼 / corresponding source. `LICENSE` is the project's GPLv3; `PDFium-LICENSE.txt` is PDFium's notice.
             - 說明見原始碼中的 `OFFICE_UX.md`、`OFFICE_UX_VALIDATION.md` 與 `docs/PORT_FROM_FORK.md`。
-            - 程式內的更新檢查仍指向原專案；本分支的更新請從這裡的 Releases 下載。
-              The in-app update check still points to the upstream project; take fork updates from this repository's Releases.
+            - 程式不再檢查原專案的更新；本分支的更新請從這裡的 Releases 下載。
+              The app no longer checks the upstream project for updates; take fork updates from this repository's Releases.
           files: |
             release/KillerPDF-Portable.exe
             release/KillerPDF-*-src.zip

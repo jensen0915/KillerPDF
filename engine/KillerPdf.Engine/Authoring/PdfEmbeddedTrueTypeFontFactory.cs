@@ -79,7 +79,15 @@ internal static class PdfEmbeddedTrueTypeFontFactory
             cidEntries.Add(("CIDToGIDMap", Name("Identity")));
         PdfDictionary cidFont = Dictionary([.. cidEntries]);
         var toUnicode = CompressedStream(BuildToUnicodeMap(mappings));
-        var encoding = CompressedStream(BuildEncodingMap(mappings));
+        (string encodingName, byte[] encodingMap) = BuildEncodingMap(mappings);
+        // An embedded CMap stream must name itself and its character collection in the stream
+        // dictionary, matching the CMap body; Acrobat rejects the font when these are absent.
+        var encoding = new PdfStream(Dictionary(
+            ("Type", Name("CMap")), ("CMapName", Name(encodingName)),
+            ("CIDSystemInfo", Dictionary(
+                ("Registry", Latin1String("Adobe")), ("Ordering", Latin1String("Identity")),
+                ("Supplement", new PdfInteger(0)))),
+            ("Filter", Name("FlateDecode"))), Compress(encodingMap));
         PdfDictionary type0 = Dictionary(
             ("Type", Name("Font")), ("Subtype", Name("Type0")),
             ("BaseFont", baseFont), ("Encoding", encodingReference),
@@ -111,7 +119,7 @@ internal static class PdfEmbeddedTrueTypeFontFactory
         return Encoding.ASCII.GetBytes(text.ToString());
     }
 
-    private static byte[] BuildEncodingMap(
+    private static (string Name, byte[] Data) BuildEncodingMap(
         IReadOnlyDictionary<ushort, EmbeddedCharacterMapping> mappings)
     {
         var entries = new StringBuilder();
@@ -136,7 +144,7 @@ internal static class PdfEmbeddedTrueTypeFontFactory
             "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
         text.Append(entries);
         text.Append("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
-        return Encoding.ASCII.GetBytes(text.ToString());
+        return (name, Encoding.ASCII.GetBytes(text.ToString()));
     }
 
     private static int Scale(int value, int unitsPerEm) =>

@@ -169,6 +169,13 @@ public sealed class EditableTextStoreTests
                 catch { continue; }
                 var name = Regex.Match(text, @"/CMapName /(KillerPDF-Identity\S*) def");
                 if (!name.Success) continue;
+                // Acrobat also needs the stream dictionary to name the map and its character collection.
+                Assert.Equal("CMap", Assert.IsType<PdfName>(stream.Dictionary[new PdfName("Type"u8)]).ValueAsLatin1());
+                Assert.Equal(name.Groups[1].Value,
+                    Assert.IsType<PdfName>(stream.Dictionary[new PdfName("CMapName"u8)]).ValueAsLatin1());
+                var system = Assert.IsType<PdfDictionary>(stream.Dictionary[new PdfName("CIDSystemInfo"u8)]);
+                Assert.Equal("Identity", Encoding.ASCII.GetString(
+                    Assert.IsType<PdfString>(system[new PdfName("Ordering"u8)]).Bytes.Span));
                 string body = text[text.IndexOf("endcodespacerange", StringComparison.Ordinal)..];
                 if (maps.TryGetValue(name.Groups[1].Value, out string? seen)) Assert.Equal(seen, body);
                 else maps[name.Groups[1].Value] = body;

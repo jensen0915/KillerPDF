@@ -374,7 +374,8 @@ internal static class PdfEngineIntegration
         byte[] result = new PdfIncrementalAnnotationEditor(source)
             .RemoveAnnotationAt(pageIndex, annotationIndex)
             .Build();
-        ReplaceWithBuiltResult(path, result);
+        // A removed link or comment must not stay recoverable from an earlier revision of the file.
+        ReplaceWithBuiltResult(path, PdfRevisionConsolidation.Consolidate(result));
     }
 
     /// <summary>Normalizes native links to invisible clickable regions through one revision.</summary>
@@ -442,7 +443,8 @@ internal static class PdfEngineIntegration
         PdfDocument target = firstIsPdf
             ? PdfDocument.Open(File.ReadAllBytes(paths[0]))
             : PdfDocument.Open(new PdfDocumentBuilder().Build());
-        var editor = new PdfIncrementalPageEditor(target);
+        // #495: a tagged first file keeps its structure, and later files without tags come in untagged.
+        var editor = new PdfIncrementalPageEditor(target).AllowUntaggedPageImports();
         foreach (string path in paths.Skip(firstIsPdf ? 1 : 0))
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -881,7 +883,10 @@ internal static class PdfEngineIntegration
         ReplaceWithBuiltResult(path, editor.Build());
     }
 
-    /// <summary>Removes pages as one byte-preserving incremental revision.</summary>
+    /// <summary>
+    /// Removes pages and folds the file into one revision, so a deleted page cannot be recovered from an
+    /// earlier one. A signed file keeps the incremental save that leaves its signatures valid.
+    /// </summary>
     internal static void RemovePages(string path, IReadOnlyCollection<int> pageIndices)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -893,7 +898,7 @@ internal static class PdfEngineIntegration
         PdfDocument document = PdfDocument.Open(source);
         var editor = new PdfIncrementalPageEditor(document);
         foreach (int pageIndex in removed) editor.RemovePage(pageIndex);
-        ReplaceWithBuiltResult(path, editor.Build());
+        ReplaceWithBuiltResult(path, PdfRevisionConsolidation.Consolidate(editor.Build()));
     }
 
     /// <summary>Renumbers application rotation state after pages are removed.</summary>
@@ -1272,7 +1277,9 @@ internal static class PdfEngineIntegration
         if (sources.Count == 0) return;
 
         PdfDocument target = PdfDocument.Open(File.ReadAllBytes(path));
-        var editor = new PdfIncrementalPageEditor(target);
+        // #495: a tagged document keeps its structure, and merged pages without tags come in
+        // untagged instead of refusing the whole merge.
+        var editor = new PdfIncrementalPageEditor(target).AllowUntaggedPageImports();
         int offset = insertionIndex == int.MaxValue ? editor.PageCount : insertionIndex;
         if (offset < 0 || offset > editor.PageCount)
             throw new ArgumentOutOfRangeException(nameof(insertionIndex));
