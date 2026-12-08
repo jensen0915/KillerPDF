@@ -72,7 +72,8 @@ internal static class EditableTextStore
                 ("FormHash", Ascii(Hash(Decode(document, form.Stream)))),
                 ("Data", data));
             var pieceInfo = Dict(("KillerPDF", Dict(
-                ("LastModified", Ascii(DateTimeOffset.UtcNow.ToString("'D:'yyyyMMddHHmmss'Z'"))),
+                ("LastModified", Ascii(DateTimeOffset.UtcNow.ToString(
+                    "'D:'yyyyMMddHHmmss'Z'", System.Globalization.CultureInfo.InvariantCulture))),
                 ("Private", privateData))));
             var entries = form.Stream.Dictionary.Where(e => !e.Key.Equals(Name("PieceInfo")))
                 .Append(new KeyValuePair<PdfName, PdfObject>(Name("PieceInfo"), pieceInfo));
