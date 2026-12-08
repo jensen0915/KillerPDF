@@ -6,7 +6,7 @@ The project moves quickly. Small, reviewable contributions are much easier to in
 
 ## Before you start
 
-Check the existing [issues](https://github.com/SteveTheKiller/KillerPDF/issues) and [discussions](https://github.com/SteveTheKiller/KillerPDF/discussions) first.
+This repository is the Traditional Chinese office edition, a fork of [KillerPDF](https://github.com/SteveTheKiller/KillerPDF) 1.8.91. Check this fork's existing [issues](https://github.com/jensen0915/KillerPDF/issues) first; bugs can also be reported by email to jensen0915@gmail.com.
 
 You do not need permission to submit:
 
@@ -65,7 +65,7 @@ KillerPDF requires the .NET 10 SDK version selected by [`global.json`](global.js
 Clone and publish the Windows application:
 
 ```powershell
-git clone https://github.com/SteveTheKiller/KillerPDF.git
+git clone https://github.com/jensen0915/KillerPDF.git
 cd KillerPDF
 dotnet publish -c Release
 ```

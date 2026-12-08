@@ -15,6 +15,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 - Picked from upstream v1.9.3 (6de8c011): PDF dates are written in the Gregorian calendar on every Windows region setting. With Windows set to the Republic of China calendar, document, annotation, link and attachment dates came out as `D:115…`, which readers cannot parse. The digital signature date and the fork's own editable-text record get the same fix, and a visible signature's `{date}` now reads `2026-12-08 10:00` on every region setting. PDF 日期在中華民國曆設定下也寫成西元年。
 - Picked from upstream v1.9.6 (fc1242eb, #455): merging, inserting or importing pages from PDFs that Excel for Microsoft 365 exports no longer fails on their zero-size `/ArtBox`; a zero-width or zero-height ArtBox, BleedBox or TrimBox is dropped and the page falls back to its CropBox. Excel 匯出的 PDF 可以合併。
 
+### Removed
+
+- The rest of the original project's updater: the lookup of the original project's GitHub releases, the download-verify-and-swap self-update, and the hidden "Check for updates on startup" option. 1.8.91-office-ux.8 had already stopped offering the update; now the code is gone, so KillerPDF no longer looks up the original project's releases at all. 移除原專案的更新檢查與自動更新程式碼。
+
+### Changed
+
+- Links and bug reports point to this fork. The About card's KillerPDF wordmark and version open this fork's repository and release, and the Portable-mode install button opens this fork's latest release; the original project stays linked as credit from the About tagline, the window footer and the installer. The crash dialog's "Report on GitHub" opens an issue on this fork, and a new "Report by Email" button starts an email to jensen0915@gmail.com with the version, Windows version and error summary. Reports opened from those two buttons replace the user's profile folder in paths with `%USERPROFILE%`. 連結與錯誤回報改到本分支，錯誤視窗新增寄信回報。
+
 ## [1.8.91-office-ux.8] - 2026-11-11 (fork fix release)
 
 ### Removed

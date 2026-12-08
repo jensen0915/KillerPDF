@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://killerpdf.net"><img src="docs/wordmark.png" height="180" alt="KillerPDF wordmark: a free, open-source PDF editor for Windows"></a>
+  <a href="https://github.com/jensen0915/KillerPDF"><img src="docs/wordmark.png" height="180" alt="KillerPDF wordmark: a free, open-source PDF editor for Windows"></a>
 </p>
 
 KillerPDF is a free, open-source PDF editor for Windows. View, annotate, OCR, merge, split, edit text, draw, sign, fill forms, print, flatten, and open password-protected PDFs without an Adobe subscription. Choose the compact Windows installer or the self-contained portable edition. Document processing stays on your computer, with no telemetry.
@@ -23,7 +23,9 @@ This is a follow-up refinement of KillerPDF 1.8.91 for everyday office documents
 
 [繁中操作說明](OFFICE_UX.md) · [驗證結果與待驗項目](OFFICE_UX_VALIDATION.md) · [發佈方式與目前狀態](PROJECT_STATUS.md) · [從舊版 fork 移植的紀錄](docs/PORT_FROM_FORK.md)
 
-This fork's Releases ship an unsigned single-file `KillerPDF-Portable.exe` that includes the .NET runtime; building from source needs the .NET 10 SDK. The in-app update check still points to the upstream project, so take fork updates from this fork's Releases.
+問題回報：[本分支的 GitHub Issues](https://github.com/jensen0915/KillerPDF/issues)，或寄信至 jensen0915@gmail.com。程式當掉時的錯誤視窗也有這兩個回報按鈕。
+
+This fork's Releases ship an unsigned single-file `KillerPDF-Portable.exe` that includes the .NET runtime; building from source needs the .NET 10 SDK. The original project's update check and self-update are removed from this fork, and the in-app links and bug reports point here; take new versions from this fork's Releases.
 
 ## The KillerPDF.Engine
 
@@ -45,7 +47,7 @@ KillerPDF 1.8 introduces The KillerPDF.Engine, an independent and reusable .NET 
 - Opens password-protected PDFs (prompts instead of erroring) and repairs damaged ones
 - Separate standard and portable downloads: the compact installer supports per-user or machine-wide deployment, while the larger portable edition includes its own runtime
 - Standards-safe saves: every release is tested against a 2,900-file veraPDF conformance corpus with a zero-regressions requirement. See [validation/RESULTS.md](validation/RESULTS.md).
-- No account or telemetry. Optional startup update checks contact GitHub and are enabled by default; downloading and installing an update requires confirmation. Turn checks off in About or the update dialog. Extra OCR languages download on demand.
+- No account or telemetry. This fork does not check for updates; new versions are published on this fork's Releases. Extra OCR languages download on demand.
 
 ## Command line
 
@@ -82,26 +84,15 @@ Full reference on the [help page](https://killerpdf.net/help.html).
 
 ## Download
 
-WinGet:
+- Portable edition of this fork: <https://github.com/jensen0915/KillerPDF/releases/latest/download/KillerPDF-Portable.exe>
+- Source (GPL3 corresponding source): the `KillerPDF-<version>-src.zip` on each release at <https://github.com/jensen0915/KillerPDF/releases>
 
-```powershell
-winget install killerpdf
-```
-
-Chocolatey:
-
-```powershell
-choco install killerpdf
-```
-
-- Standard installer: <https://github.com/SteveTheKiller/KillerPDF/releases/latest/download/KillerPDF.exe>
-- Portable edition: <https://github.com/SteveTheKiller/KillerPDF/releases/latest/download/KillerPDF-Portable.exe>
-- Source (GPL3 corresponding source for this release): <https://github.com/SteveTheKiller/KillerPDF/releases/download/v1.8.91/KillerPDF-1.8.91-src.zip>
+WinGet (`winget install killerpdf`), Chocolatey (`choco install killerpdf`) and the standard installer install the original project, not this fork. 這些管道安裝的是原專案版本，會蓋掉本分支的修改。
 
 ## Build from source
 
 ```powershell
-git clone https://github.com/SteveTheKiller/KillerPDF.git
+git clone https://github.com/jensen0915/KillerPDF.git
 cd KillerPDF
 dotnet publish -c Release
 ```
