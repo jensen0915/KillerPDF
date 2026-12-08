@@ -932,6 +932,8 @@ KillerPDF 不会创建两个已安装的副本。</sys:String>
     <sys:String x:Key="Str_Crash_Copy">复制报告</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">打开日志</sys:String>
     <sys:String x:Key="Str_Crash_Report">在 GitHub 上报告</sys:String>
+    <sys:String x:Key="Str_Crash_Email">发邮件反馈</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">请简述发生错误前做了哪些操作。按“复制报告”可获取完整报告，贴到这封邮件里。</sys:String>
     <sys:String x:Key="Str_Crash_Continue">继续</sys:String>
     <sys:String x:Key="Str_Crash_Quit">退出</sys:String>
     <sys:String x:Key="Str_Btn_OK">确定</sys:String>

@@ -936,6 +936,8 @@ Przeskalować je do obsługiwanego rozmiaru? Strony zachowują swój wygląd i p
     <sys:String x:Key="Str_Crash_Copy">Kopiuj raport</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">Otwórz dzienniki</sys:String>
     <sys:String x:Key="Str_Crash_Report">Zgłoś na GitHubie</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">Kontynuuj</sys:String>
     <sys:String x:Key="Str_Crash_Quit">Zakończ</sys:String>
     <sys:String x:Key="Str_Btn_OK">OK</sys:String>

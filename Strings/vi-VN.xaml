@@ -947,6 +947,8 @@ Thu phóng chúng về kích thước được hỗ trợ? Các trang vẫn gi�
     <sys:String x:Key="Str_Crash_Copy">Sao chép báo cáo</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">Mở nhật ký</sys:String>
     <sys:String x:Key="Str_Crash_Report">Báo cáo trên GitHub</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">Tiếp tục</sys:String>
     <sys:String x:Key="Str_Crash_Quit">Thoát</sys:String>
     <!-- Văn bản dùng chung không bao giờ được bỏ qua ngôn ngữ đang hoạt động (#227) -->

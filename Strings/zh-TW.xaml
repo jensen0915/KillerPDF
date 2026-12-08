@@ -930,6 +930,8 @@ KillerPDF 不會建立兩個已安裝的複本。</sys:String>
     <sys:String x:Key="Str_Crash_Copy">複製報告</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">開啟記錄</sys:String>
     <sys:String x:Key="Str_Crash_Report">在 GitHub 上回報</sys:String>
+    <sys:String x:Key="Str_Crash_Email">寄信回報</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">請簡述發生錯誤前做了哪些操作。按「複製報告」可取得完整報告，貼在這封信裡。</sys:String>
     <sys:String x:Key="Str_Crash_Continue">繼續</sys:String>
     <sys:String x:Key="Str_Crash_Quit">結束</sys:String>
     <sys:String x:Key="Str_Btn_OK">確定</sys:String>

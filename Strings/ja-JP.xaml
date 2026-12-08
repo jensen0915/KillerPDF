@@ -947,6 +947,8 @@ Windows の設定 - 既定のアプリ を開きます。</sys:String>
     <sys:String x:Key="Str_Crash_Copy">レポートをコピー</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">ログを開く</sys:String>
     <sys:String x:Key="Str_Crash_Report">GitHub で報告</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">続行</sys:String>
     <sys:String x:Key="Str_Crash_Quit">終了</sys:String>
     <!-- Shared text that must never bypass the active locale (#227) -->

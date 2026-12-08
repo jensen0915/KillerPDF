@@ -947,6 +947,8 @@ Scale them to a supported size? The pages keep their look and proportions.</sys:
     <sys:String x:Key="Str_Crash_Copy">Copy Report</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">Open Logs</sys:String>
     <sys:String x:Key="Str_Crash_Report">Report on GitHub</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">Continue</sys:String>
     <sys:String x:Key="Str_Crash_Quit">Quit</sys:String>
     <!-- Shared text that must never bypass the active locale (#227) -->

@@ -933,6 +933,8 @@ Změnit jejich velikost na podporovanou? Stránky si zachovají vzhled i proporc
     <sys:String x:Key="Str_Crash_Copy">Kopírovat hlášení</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">Otevřít protokoly</sys:String>
     <sys:String x:Key="Str_Crash_Report">Nahlásit na GitHubu</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">Pokračovat</sys:String>
     <sys:String x:Key="Str_Crash_Quit">Ukončit</sys:String>
     <sys:String x:Key="Str_Btn_OK">OK</sys:String>

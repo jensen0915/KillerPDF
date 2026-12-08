@@ -947,6 +947,8 @@ Dimensioná-las para um tamanho aceito? As páginas mantêm a aparência e as pr
     <sys:String x:Key="Str_Crash_Copy">Copiar relatório</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">Abrir logs</sys:String>
     <sys:String x:Key="Str_Crash_Report">Relatar no GitHub</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">Continuar</sys:String>
     <sys:String x:Key="Str_Crash_Quit">Sair</sys:String>
     <!-- Shared text that must never bypass the active locale (#227) -->

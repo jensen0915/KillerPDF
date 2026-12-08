@@ -947,6 +947,8 @@ Les redimensionner à une taille prise en charge ? Les pages conservent leur app
     <sys:String x:Key="Str_Crash_Copy">Copier le rapport</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">Ouvrir les journaux</sys:String>
     <sys:String x:Key="Str_Crash_Report">Signaler sur GitHub</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">Continuer</sys:String>
     <sys:String x:Key="Str_Crash_Quit">Quitter</sys:String>
     <!-- Shared text that must never bypass the active locale (#227) -->

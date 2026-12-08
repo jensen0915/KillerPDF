@@ -928,6 +928,8 @@ Windows সেটিংস - ডিফল্ট অ্যাপ খুলবে�
     <sys:String x:Key="Str_Crash_Copy">রিপোর্ট কপি করুন</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">লগ খুলুন</sys:String>
     <sys:String x:Key="Str_Crash_Report">GitHub-এ রিপোর্ট করুন</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">চালিয়ে যান</sys:String>
     <sys:String x:Key="Str_Crash_Quit">প্রস্থান</sys:String>
     <sys:String x:Key="Str_Btn_OK">ঠিক আছে</sys:String>

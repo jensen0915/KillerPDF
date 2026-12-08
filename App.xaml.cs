@@ -447,6 +447,16 @@ namespace KillerPDF
         private static string CrashText(string key, string fallback) =>
             System.Windows.Application.Current?.TryFindResource(key) as string ?? fallback;
 
+        // Fork: a report leaves the PC as a public GitHub issue or an e-mail, so the Windows user
+        // name in paths such as C:\Users\<name>\... is replaced before the text is sent.
+        internal static string ScrubUserPaths(string text)
+        {
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return string.IsNullOrEmpty(profile)
+                ? text
+                : text.Replace(profile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static void EnsureCrashPreviewGrain()
         {
             const int size = 256;
@@ -515,7 +525,8 @@ namespace KillerPDF
                 Title = title,
                 Width = 760,
                 Height = 540,
-                MinWidth = 620,
+                // Fits the four report buttons (the e-mail one is the fork's) beside Continue and Quit.
+                MinWidth = 720,
                 MinHeight = 430,
                 ShowInTaskbar = owner is null
             };
@@ -688,26 +699,59 @@ namespace KillerPDF
             {
                 try
                 {
-                    var msgLen = Math.Min(80, ex.Message.Length);
+                    // Fork: reports go to this fork's issues, not the original project's.
+                    string message = ScrubUserPaths(ex.Message);
+                    var msgLen = Math.Min(80, message.Length);
                     var title  = Uri.EscapeDataString(
-                        $"Crash: {ex.GetType().Name}: {ex.Message[..msgLen]}");
-                    var stack  = ex.StackTrace?.Length > 800
-                        ? ex.StackTrace[..800] + "\n... (truncated)"
-                        : ex.StackTrace ?? "(no stack trace)";
+                        $"Crash: {ex.GetType().Name}: {message[..msgLen]}");
+                    string fullStack = ScrubUserPaths(ex.StackTrace ?? "(no stack trace)");
+                    var stack  = fullStack.Length > 800
+                        ? fullStack[..800] + "\n... (truncated)"
+                        : fullStack;
                     var body = Uri.EscapeDataString(
                         $"**Version:** {AppVersion.Display}\n" +
                         $"**OS:** {Environment.OSVersion}\n" +
                         $"**Exception:** `{ex.GetType().FullName}`\n" +
-                        $"**Message:** {ex.Message}\n\n" +
+                        $"**Message:** {message}\n\n" +
                         $"```\n{stack}\n```\n\n" +
-                        $"_Log folder: `{CrashReporter.LogDir}`_");
+                        $"_Log folder: `{ScrubUserPaths(CrashReporter.LogDir)}`_");
                     Process.Start(new ProcessStartInfo(
-                        $"https://github.com/SteveTheKiller/KillerPDF/issues/new?title={title}&body={body}")
+                        $"{Features.AboutController.Repo}/issues/new?title={title}&body={body}")
                         { UseShellExecute = true });
                 }
                 catch { }
             };
             leftBtns.Children.Add(githubBtn);
+            // Fork: the same report by e-mail, for users without a GitHub account.
+            var emailBtn = MakeCrashButton(CrashText("Str_Crash_Email", "Report by Email"), button, buttonHover,
+                new SolidColorBrush(Color.FromRgb(0x60, 0xc0, 0xff)), 112);
+            emailBtn.Margin = new Thickness(8, 0, 0, 0);
+            emailBtn.ToolTip = Features.AboutController.ReportEmail;
+            emailBtn.Click += (_, _) =>
+            {
+                try
+                {
+                    string message = ScrubUserPaths(ex.Message);
+                    if (message.Length > 300) message = message[..300] + "...";
+                    string stack = ScrubUserPaths(ex.StackTrace ?? "(no stack trace)");
+                    if (stack.Length > 600) stack = stack[..600] + "\r\n... (truncated)";
+                    string subject = $"KillerPDF {AppVersion.Display} crash: {ex.GetType().Name}";
+                    string body =
+                        CrashText("Str_Crash_EmailHint",
+                            "Please describe what you were doing when the error happened. Copy Report gives the full report to paste here.") +
+                        "\r\n\r\n" +
+                        $"Version: {AppVersion.Display}\r\n" +
+                        $"OS: {Environment.OSVersion}\r\n" +
+                        $"Exception: {ex.GetType().FullName}\r\n" +
+                        $"Message: {message}\r\n\r\n{stack}";
+                    Process.Start(new ProcessStartInfo(
+                        $"mailto:{Features.AboutController.ReportEmail}" +
+                        $"?subject={Uri.EscapeDataString(subject)}&body={Uri.EscapeDataString(body)}")
+                        { UseShellExecute = true });
+                }
+                catch { }
+            };
+            leftBtns.Children.Add(emailBtn);
             DockPanel.SetDock(leftBtns, Dock.Left);
             btnPanel.Children.Add(leftBtns);
             var rightBtns = new StackPanel

@@ -928,6 +928,8 @@ Desteklenen bir boyuta ölçeklensin mi? Sayfaların görünümü ve oranları k
     <sys:String x:Key="Str_Crash_Copy">Raporu kopyala</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">Günlükleri aç</sys:String>
     <sys:String x:Key="Str_Crash_Report">GitHub'da bildir</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">Devam et</sys:String>
     <sys:String x:Key="Str_Crash_Quit">Çık</sys:String>
     <sys:String x:Key="Str_Btn_OK">Tamam</sys:String>

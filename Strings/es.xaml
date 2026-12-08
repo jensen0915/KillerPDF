@@ -928,6 +928,8 @@ Abre Configuración de Windows - Aplicaciones predeterminadas.</sys:String>
     <sys:String x:Key="Str_Crash_Copy">Copiar informe</sys:String>
     <sys:String x:Key="Str_Crash_OpenLogs">Abrir registros</sys:String>
     <sys:String x:Key="Str_Crash_Report">Informar en GitHub</sys:String>
+    <sys:String x:Key="Str_Crash_Email">Report by Email</sys:String>
+    <sys:String x:Key="Str_Crash_EmailHint">Please describe what you were doing when the error happened. Copy Report gives the full report to paste into this e-mail.</sys:String>
     <sys:String x:Key="Str_Crash_Continue">Continuar</sys:String>
     <sys:String x:Key="Str_Crash_Quit">Salir</sys:String>
     <sys:String x:Key="Str_Btn_OK">Aceptar</sys:String>
