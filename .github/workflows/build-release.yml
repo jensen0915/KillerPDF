@@ -122,6 +122,8 @@ jobs:
             - 說明見原始碼中的 `OFFICE_UX.md`、`OFFICE_UX_VALIDATION.md` 與 `docs/PORT_FROM_FORK.md`。
             - 程式不再檢查原專案的更新；本分支的更新請從這裡的 Releases 下載。
               The app no longer checks the upstream project for updates; take fork updates from this repository's Releases.
+            - 問題回報：本分支的 [GitHub Issues](https://github.com/jensen0915/KillerPDF/issues)，或寄信至 jensen0915@gmail.com。程式當掉時的錯誤視窗也有這兩個回報按鈕。
+              Report problems in this repository's Issues or by email to jensen0915@gmail.com; the crash dialog offers both.
           files: |
             release/KillerPDF-Portable.exe
             release/KillerPDF-*-src.zip
