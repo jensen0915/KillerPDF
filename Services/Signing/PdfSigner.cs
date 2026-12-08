@@ -1,7 +1,9 @@
 using System;
 using System.IO;
 using System.Security.Cryptography.X509Certificates;
+using System.Linq;
 using KillerPdf.Engine.Documents;
+using KillerPdf.Engine.Fonts;
 using KillerPdf.Engine.Signing;
 
 namespace KillerPDF.Services.Signing
@@ -12,9 +14,32 @@ namespace KillerPDF.Services.Signing
         public sealed record SignInfo(string Reason, string Location, string Contact,
             VisibleSignatureInfo? VisibleAppearance = null);
 
+        /// <summary>A visible signature. <paramref name="PreferredFontFamily"/> is the face the
+        /// text is drawn in when it needs more than Latin-1 - normally the default text font.</summary>
         public sealed record VisibleSignatureInfo(
             int PageIndex, double Left, double Bottom, double Width, double Height,
-            double FontSize, string Text);
+            double FontSize, string Text, string? PreferredFontFamily = null);
+
+        /// <summary>True when the text has a character outside Latin-1, the only characters the
+        /// engine's standard Helvetica can draw; Chinese used to come out as question marks.</summary>
+        internal static bool NeedsEmbeddedFont(string text) =>
+            text.Any(character => character > byte.MaxValue);
+
+        /// <summary>The installed family the text is embedded in: the preferred family when it covers
+        /// the text, otherwise the script's own chain (新細明體 or 微軟正黑體 for Chinese).</summary>
+        internal static string AppearanceFamily(string text, string? preferredFamily) =>
+            FontCoverage.PickFamily(
+                string.IsNullOrWhiteSpace(preferredFamily) ? "Segoe UI" : preferredFamily, text);
+
+        private static TrueTypeFont? AppearanceFont(string text, string? preferredFamily)
+        {
+            if (!NeedsEmbeddedFont(text)) return null;
+            string family = AppearanceFamily(text, preferredFamily);
+            byte[] bytes = InstalledFontCatalog.RegularFaceBytes(family)
+                ?? throw new InvalidOperationException(
+                    $"The font {family} is not installed, so the signature text cannot be drawn.");
+            return TrueTypeFont.Load(bytes);
+        }
 
         // Keep signing behind the injected service instance used by the application and tests.
 #pragma warning disable CA1822
@@ -48,7 +73,8 @@ namespace KillerPDF.Services.Signing
                         Width = appearance.Width,
                         Height = appearance.Height,
                         FontSize = appearance.FontSize,
-                        Text = appearance.Text
+                        Text = appearance.Text,
+                        Font = AppearanceFont(appearance.Text, appearance.PreferredFontFamily)
                     }
                     : null,
             };

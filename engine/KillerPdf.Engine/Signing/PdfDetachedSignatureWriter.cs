@@ -6,6 +6,7 @@ using System.Text;
 using KillerPdf.Engine.Documents;
 using KillerPdf.Engine.Authoring;
 using KillerPdf.Engine.CrossReference;
+using KillerPdf.Engine.Fonts;
 using KillerPdf.Engine.Objects;
 using KillerPdf.Engine.Security;
 using KillerPdf.Engine.Writing;
@@ -90,7 +91,7 @@ public static class PdfDetachedSignatureWriter
 
         var update = new PdfIncrementalUpdateBuilder(document);
         PdfIndirectReference? appearanceReference = options.VisibleAppearance is null
-            ? null : update.AddObject(BuildVisibleAppearance(options.VisibleAppearance));
+            ? null : update.AddObject(BuildVisibleAppearance(update, options.VisibleAppearance));
         PdfIndirectReference signatureReference = update.ReserveObject();
         update.KeepObjectDirect(signatureReference);
         update.SetObject(signatureReference,
@@ -1677,11 +1678,25 @@ public static class PdfDetachedSignatureWriter
         }
     }
 
-    private static PdfStream BuildVisibleAppearance(PdfSignatureAppearance appearance)
+    private static PdfStream BuildVisibleAppearance(
+        PdfIncrementalUpdateBuilder update, PdfSignatureAppearance appearance)
     {
-        string text = ToWinAnsi(appearance.Text);
-        string[] lines = text.Replace("\r\n", "\n", StringComparison.Ordinal)
+        string[] lines = appearance.Text.Replace("\r\n", "\n", StringComparison.Ordinal)
             .Replace('\r', '\n').Split('\n');
+        // Helvetica only has Latin-1, so with a supplied font every line becomes 2-byte codes of
+        // an embedded subset; Chinese text used to be written as question marks.
+        EmbeddedFontUsage? usage = appearance.Font is { } embedded
+            ? new EmbeddedFontUsage(embedded, Name("F1")) : null;
+        string[] shown = usage is null
+            ? [.. lines.Select(line => "(" + EscapeLiteral(ToWinAnsi(line)) + ")")]
+            : [.. lines.Select(line => EmbeddedHexString(usage, line))];
+        PdfObject font = usage is { Mappings.Count: > 0 }
+            ? EmbedAppearanceFont(update, usage)
+            : Dictionary(
+                ("Type", Name("Font")),
+                ("Subtype", Name("Type1")),
+                ("BaseFont", Name("Helvetica")),
+                ("Encoding", Name("WinAnsiEncoding")));
         double lineHeight = appearance.FontSize * 1.25;
         double y = appearance.Height - appearance.FontSize - 8;
         var content = new StringBuilder();
@@ -1693,20 +1708,15 @@ public static class PdfDetachedSignatureWriter
             .Append(Number(Math.Max(0, appearance.Height - 1.5))).Append(" re S ")
             .Append("0.1 0.1 0.1 rg BT /F1 ")
             .Append(Number(appearance.FontSize)).Append(" Tf ");
-        foreach (string line in lines)
+        foreach (string line in shown)
         {
             if (y < 4) break;
-            content.Append("1 0 0 1 8 ").Append(Number(y)).Append(" Tm (")
-                .Append(EscapeLiteral(line)).Append(") Tj ");
+            content.Append("1 0 0 1 8 ").Append(Number(y)).Append(" Tm ")
+                .Append(line).Append(" Tj ");
             y -= lineHeight;
         }
         content.Append("ET Q\n");
 
-        PdfDictionary font = Dictionary(
-            ("Type", Name("Font")),
-            ("Subtype", Name("Type1")),
-            ("BaseFont", Name("Helvetica")),
-            ("Encoding", Name("WinAnsiEncoding")));
         return new PdfStream(Dictionary(
             ("Type", Name("XObject")),
             ("Subtype", Name("Form")),
@@ -1724,6 +1734,46 @@ public static class PdfDetachedSignatureWriter
 
     private static string ToWinAnsi(string value) =>
         Encoding.Latin1.GetString(Encoding.Latin1.GetBytes(value));
+
+    // One line as a hex string of the embedded subset's 2-byte character codes.
+    private static string EmbeddedHexString(EmbeddedFontUsage usage, string line)
+    {
+        var hex = new StringBuilder("<");
+        foreach (FontGlyphMapping mapping in usage.Font.MapText(line))
+        {
+            if (mapping.Glyph == 0)
+            {
+                // A tab, zero-width joiner or other invisible character has nothing to draw.
+                if (mapping.UnicodeSequence.EnumerateRunes().All(IsInvisible)) continue;
+                throw new ArgumentException(
+                    $"The signature appearance font {usage.Font.PostScriptName} has no glyph for " +
+                    $"'{mapping.UnicodeSequence}'.", nameof(PdfSignatureOptions.VisibleAppearance));
+            }
+            ushort code = usage.AddMapping(mapping.Glyph, mapping.UnicodeSequence);
+            hex.Append(code.ToString("X4", CultureInfo.InvariantCulture));
+        }
+        return hex.Append('>').ToString();
+
+        static bool IsInvisible(Rune rune) => Rune.IsWhiteSpace(rune)
+            || Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format;
+    }
+
+    private static PdfIndirectReference EmbedAppearanceFont(
+        PdfIncrementalUpdateBuilder update, EmbeddedFontUsage usage)
+    {
+        PdfIndirectReference type0 = update.ReserveObject();
+        PdfIndirectReference cidFont = update.ReserveObject();
+        PdfIndirectReference descriptor = update.ReserveObject();
+        PdfIndirectReference fontFile = update.ReserveObject();
+        PdfIndirectReference toUnicode = update.ReserveObject();
+        PdfIndirectReference encoding = update.ReserveObject();
+        EmbeddedTrueTypeFontObjects values = PdfEmbeddedTrueTypeFontFactory.Create(
+            usage.Font, usage.Mappings, type0, cidFont, descriptor, fontFile, toUnicode, encoding);
+        update.SetObject(type0, values.Type0).SetObject(cidFont, values.CidFont)
+            .SetObject(descriptor, values.Descriptor).SetObject(fontFile, values.FontFile)
+            .SetObject(toUnicode, values.ToUnicode).SetObject(encoding, values.Encoding);
+        return type0;
+    }
 
     private static string EscapeLiteral(string value) => value
         .Replace("\\", "\\\\", StringComparison.Ordinal)

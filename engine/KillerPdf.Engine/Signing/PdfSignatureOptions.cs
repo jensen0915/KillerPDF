@@ -1,6 +1,7 @@
 namespace KillerPdf.Engine.Signing;
 
 using KillerPdf.Engine.Authoring;
+using KillerPdf.Engine.Fonts;
 using KillerPdf.Engine.Writing;
 
 /// <summary>Descriptive values written into an approval-signature dictionary.</summary>
@@ -71,4 +72,10 @@ public sealed record PdfSignatureAppearance
     public string Text { get; init; } = "Digitally signed";
     /// <summary>Gets the text size in PDF points.</summary>
     public double FontSize { get; init; } = 10;
+    /// <summary>
+    /// Gets the optional font the text is drawn with, embedded as a subset with a ToUnicode map.
+    /// When null the text uses the standard Helvetica font, which only draws Latin-1 characters;
+    /// supply a font that covers the text for Chinese or any other script.
+    /// </summary>
+    public TrueTypeFont? Font { get; init; }
 }

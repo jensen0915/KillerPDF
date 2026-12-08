@@ -417,8 +417,20 @@ namespace KillerPDF
             double bottom = top ? page.Height - margin - height : margin;
             string signer = certificate.GetNameInfo(X509NameType.SimpleName, false);
             if (string.IsNullOrWhiteSpace(signer)) signer = certificate.Subject;
+            string text = ExpandAppearanceText(_appearanceText.Text, signer);
+            // Chinese and other non-Latin text is embedded in the default text font (新細明體 in a
+            // Traditional Chinese setup). Say so before signing if no installed font has a character,
+            // since a signed copy cannot be fixed afterwards.
+            string preferredFont = Controls.PdfViewer.DefaultTextFontName;
+            if (PdfSigner.NeedsEmbeddedFont(text))
+            {
+                string missing = FontCoverage.UncoveredChars(
+                    PdfSigner.AppearanceFamily(text, preferredFont), text);
+                if (missing.Length > 0)
+                { Warn(string.Format(CultureInfo.CurrentCulture, L("Str_Font_NoGlyphs"), missing)); return false; }
+            }
             appearance = new PdfSigner.VisibleSignatureInfo(pageNumber - 1, left, bottom, width, height,
-                fontSize, ExpandAppearanceText(_appearanceText.Text, signer));
+                fontSize, text, preferredFont);
             return true;
 
             static bool TryDimension(TextBox box, out double value) =>
