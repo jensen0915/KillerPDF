@@ -3010,7 +3010,7 @@
                     <TextBlock FontSize="16" TextOptions.TextFormattingMode="Ideal" VerticalAlignment="Center"
                                FontFamily="{DynamicResource BrandSansFont}" Margin="0,0,14,0">
                         <Run Text="&#x00A9; 2026 " Foreground="{DynamicResource TextFooter}"/>
-                        <Hyperlink NavigateUri="https://thekiller.net"
+                        <Hyperlink NavigateUri="https://github.com/SteveTheKiller/KillerPDF"
                                    RequestNavigate="Hyperlink_RequestNavigate"
                                    Foreground="{DynamicResource TextFooter}" TextDecorations="None">
                             <Run Text="Steve the Killer"/>
@@ -3376,15 +3376,6 @@
                     </Border>
                     <Control Panel.ZIndex="20" Style="{StaticResource PaneBevelOverlay}"/>
                     </Grid>
-                    <!-- Update notice: shown only when a newer release is found (set in code-behind) -->
-                    <Button x:Name="AboutUpdateButton" Visibility="Collapsed"
-                            Margin="0,14,0,0" HorizontalAlignment="Left"
-                            Style="{StaticResource OutlineButton}" Padding="14,7"
-                            Click="AboutUpdateButton_Click">
-                        <TextBlock x:Name="AboutUpdateText" Text="{DynamicResource Str_Btn_DoUpdate}"
-                                   FontFamily="{DynamicResource UiFont}" FontSize="12" FontWeight="SemiBold"
-                                   Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType={x:Type Button}}}"/>
-                    </Button>
                     <!-- Footer row: the recent-files privacy toggle (#146) sits left, the tiny
                          destructive Clear-all-Data link top-right (red on hover). The About
                          window is where the data-hygiene controls live. -->
@@ -3405,11 +3396,6 @@
                                   Content="{DynamicResource Str_LinkConfirmSetting}"
                                   Style="{StaticResource ThemeCheck}" FontSize="11"
                                   Checked="LinkConfirmCheck_Toggled" Unchecked="LinkConfirmCheck_Toggled"/>
-                        <CheckBox x:Name="StartupUpdateCheck" Margin="0,6,0,0"
-                                  Style="{StaticResource ThemeCheck}" FontSize="11"
-                                  Click="StartupUpdateCheck_Click">
-                            <TextBlock Text="{DynamicResource Str_StartupUpdateCheck}" TextWrapping="Wrap"/>
-                        </CheckBox>
                     </StackPanel>
                     <TextBlock DockPanel.Dock="Right" FontFamily="{DynamicResource UiFont}" FontSize="10"
                                VerticalAlignment="Top" Margin="0,6,0,0">

@@ -243,7 +243,8 @@ namespace KillerLauncher
         private void Cancel_Click(object sender, RoutedEventArgs e) { DialogResult = false; }
         private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) { if (e.LeftButton == MouseButtonState.Pressed) DragMove(); }
         private void Website_Click(object sender, RoutedEventArgs e) =>
-            Process.Start(new ProcessStartInfo("https://thekiller.net") { UseShellExecute = true });
+            // Fork: credits the original project through its source on GitHub.
+            Process.Start(new ProcessStartInfo("https://github.com/SteveTheKiller/KillerPDF") { UseShellExecute = true });
 
         internal static ImageBrush CreateGrain()
         {

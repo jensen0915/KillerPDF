@@ -10,8 +10,9 @@ namespace KillerPDF
     /// <summary>
     /// The About overlay's window half: the IAboutHost implementation that maps the controller's
     /// values onto the named XAML elements, the inline construction the card needs, and the click
-    /// handlers. All the logic - signature, hashing, update check, self-update - lives in
-    /// <see cref="AboutController"/>.
+    /// handlers. All the logic - signature and hashing - lives in <see cref="AboutController"/>.
+    /// Fork: the original project's update check and self-update are removed, and the links point
+    /// to this fork, with the original project linked for credit.
     ///
     /// NOTE: this stays "namespace KillerPDF" rather than KillerPDF.Shell, because it is a partial
     /// of MainWindow and every partial of a class must share one namespace. It moves to
@@ -51,21 +52,8 @@ namespace KillerPDF
         string IAboutHost.Thumbprint  { set => AboutThumbprintBlock.Text = value; }
         string IAboutHost.Sha256      { set => AboutSha256Block.Text     = value; }
         string IAboutHost.ReleaseDate { set => AboutReleaseDateBlock.Text = value; }
-        string IAboutHost.UpdateText  { set => AboutUpdateText.Text      = value; }
 
-        bool IAboutHost.UpdateVisible
-        {
-            set => AboutUpdateButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        bool IAboutHost.UpdateEnabled { set => AboutUpdateButton.IsEnabled = value; }
-
-        bool IAboutHost.IsDirty => Viewer.IsDirtyRef || ViewerB.IsDirtyRef
-            || AllSessions().Any(session => session.IsDirty);
-
-        string? IAboutHost.FileToReopen => _originalFile ?? _currentFile;
-
-        /// <summary>Version line, as a hyperlink through to that release tag.</summary>
+        /// <summary>Version line, as a hyperlink through to this fork's release tag.</summary>
         void IAboutHost.SetVersion(string version)
         {
             AboutVersionBlock.Inlines.Clear();
@@ -95,13 +83,10 @@ namespace KillerPDF
             FadeOverlayIn(AboutOverlay);
         }
 
-        // ---- Card content that never varies with the signature or the update state ------------
+        // ---- Card content that never varies with the signature ---------------------------------
 
         private void BuildAboutStaticContent()
         {
-            StartupUpdateCheck.IsChecked = Services.ReleaseUpdateCheck.IsEnabled(
-                App.GetSetting(Services.ReleaseUpdateCheck.Setting));
-            if (!Features.AboutController.ChecksForUpdates) StartupUpdateCheck.Visibility = Visibility.Collapsed;
             // Reuse the main window's film-grain texture on the About card.
             if (GrainBrush?.ImageSource != null) AboutGrainBrush.ImageSource = GrainBrush.ImageSource;
 
@@ -128,7 +113,9 @@ namespace KillerPDF
                 FontWeight = FontWeights.Normal,
                 Foreground = Res("AccentLogo")
             });
-            hl.Click += (_, _) => AboutController.OpenUrl("https://killerpdf.net");
+            // Fork: the wordmark opens this fork's GitHub, not the original project's website.
+            hl.Click += (_, _) => AboutController.OpenUrl(AboutController.Repo);
+            hl.ToolTip = AboutController.Repo;
             AboutLogoBlock.Inlines.Add(hl);
 
             // The shadow copy mirrors the real runs exactly (sizes, weights, fonts), so the blur
@@ -181,8 +168,10 @@ namespace KillerPDF
             }
 
             AddText(pre);
-            AboutTaglineBlock.Inlines.Add(
-                AccentLink("Killer Tools", () => AboutController.OpenUrl("https://killertools.net")));
+            // Fork: the brand credits the original project, so it links to its source on GitHub.
+            var brandLink = AccentLink("Killer Tools", () => AboutController.OpenUrl(AboutController.UpstreamRepo));
+            brandLink.ToolTip = AboutController.UpstreamRepo;
+            AboutTaglineBlock.Inlines.Add(brandLink);
             AddText(suf);
         }
 
@@ -214,12 +203,6 @@ namespace KillerPDF
 
         private void AboutOverlayClose_Click(object sender, RoutedEventArgs e)
             => CloseAboutOverlay();
-
-        private void AboutUpdateButton_Click(object sender, RoutedEventArgs e) => About.Update();
-
-        private void StartupUpdateCheck_Click(object sender, RoutedEventArgs e)
-            => App.SetSetting(Services.ReleaseUpdateCheck.Setting,
-                StartupUpdateCheck.IsChecked == true ? "1" : "0");
 
         /// <summary>
         /// "Clear all Data" footer link: wipes settings, downloaded OCR language packs, and temp

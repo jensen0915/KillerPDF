@@ -1017,7 +1017,7 @@ KillerPDF 不會建立兩個已安裝的複本。</sys:String>
     <sys:String x:Key="Str_Form_Initial">姓名縮寫</sys:String>
     <sys:String x:Key="Str_Compare_PreviousRegion">上一個變更區域</sys:String>
     <sys:String x:Key="Str_Compare_NextRegion">下一個變更區域</sys:String>
-    <sys:String x:Key="Str_Portable_InstallTip">可攜模式 - 取得安裝版</sys:String>
+    <sys:String x:Key="Str_Portable_InstallTip">可攜模式 - 前往本版的最新發佈頁面</sys:String>
     <sys:String x:Key="Str_Print_PreviewFailed">無法呈現預覽：&#10;{0}</sys:String>
     <sys:String x:Key="Str_Print_PreparingToPrint">正在準備列印…</sys:String>
     <sys:String x:Key="Str_Link_GoToPage">前往第 {0} 頁</sys:String>

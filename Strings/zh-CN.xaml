@@ -1019,7 +1019,7 @@ KillerPDF 不会创建两个已安装的副本。</sys:String>
     <sys:String x:Key="Str_Form_Initial">姓名首字母</sys:String>
     <sys:String x:Key="Str_Compare_PreviousRegion">上一个更改区域</sys:String>
     <sys:String x:Key="Str_Compare_NextRegion">下一个更改区域</sys:String>
-    <sys:String x:Key="Str_Portable_InstallTip">便携模式 - 获取安装版</sys:String>
+    <sys:String x:Key="Str_Portable_InstallTip">便携模式 - 前往本版的最新发布页面</sys:String>
     <sys:String x:Key="Str_Print_PreviewFailed">无法呈现预览:&#10;{0}</sys:String>
     <sys:String x:Key="Str_Print_PreparingToPrint">正在准备打印...</sys:String>
     <sys:String x:Key="Str_Link_GoToPage">转到第 {0} 页</sys:String>

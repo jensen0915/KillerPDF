@@ -36,18 +36,6 @@ namespace KillerPDF.Features
         /// somebody else must not claim the alias.</summary>
         void SetAlias(string? alias);
 
-        /// <summary>Whether a newer release exists, and whether the button is live while a
-        /// download is running.</summary>
-        string UpdateText { set; }
-        bool UpdateVisible { set; }
-        bool UpdateEnabled { set; }
-
-        /// <summary>Blocks a self-update while there are unsaved changes.</summary>
-        bool IsDirty { get; }
-
-        /// <summary>The document to reopen after the update relaunches, if any.</summary>
-        string? FileToReopen { get; }
-
         /// <summary>Dismisses any other full-window overlay, then fades the About card in.
         /// The overlays are mutually exclusive rather than stacking.</summary>
         void ShowCard();

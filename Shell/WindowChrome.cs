@@ -392,10 +392,12 @@ namespace KillerPDF
             SendMessage(hwnd, WM_NCLBUTTONDOWN, new IntPtr(HTBOTTOMRIGHT), IntPtr.Zero);
         }
 
+        // Fork: this fork's latest release. The original project's release page offered its own
+        // installer, which would replace this build with the original app.
         private void Install_Click(object sender, RoutedEventArgs e)
         {
             Process.Start(new ProcessStartInfo(
-                "https://github.com/SteveTheKiller/KillerPDF/releases/latest")
+                $"{Features.AboutController.Repo}/releases/latest")
                 { UseShellExecute = true });
         }
 
