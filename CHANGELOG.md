@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 
 ## [Unreleased]
 
+### Added
+
+- A `{rocdate}` placeholder for a visible digital signature's text: it shows the signing time with the Republic of China year, `115/12/08 10:00`, in the same form as the office date tool's ROC option. The Traditional Chinese default text uses it; `{date}` still gives `2026-12-08 10:00`. The signing time recorded inside the PDF stays Gregorian, as the PDF format requires. 簽章外觀可顯示民國日期。
+
 ### Security
 
 - Picked from upstream v1.9.5 and v1.9.6 (065c7014, pipe part; 28a85d49): a second launch sends its file only to a single-instance pipe owned by the signed-in user. The pipe's owner is set to the user even when KillerPDF runs as administrator, and the sender checks it, so another account on the same PC that created the pipe name first no longer receives the paths and links this user opens. 開檔只送給本人建立的管道。

@@ -43,6 +43,14 @@ public sealed class LocalizationParityTests
     }
 
     [Fact]
+    public void TraditionalChineseSignatureTextShowsTheRocDate()
+    {
+        string template = ReadStrings(Path.Combine(StringsDirectory, "zh-TW.xaml"))["Str_Sign_AppearanceDefault"];
+        Assert.Contains("{rocdate}", template);
+        Assert.DoesNotContain("{date}", template);
+    }
+
+    [Fact]
     public void Issue227SharedSurfacesHaveResourceKeys()
     {
         var english = ReadStrings(Path.Combine(StringsDirectory, "en-US.xaml"));

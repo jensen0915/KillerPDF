@@ -433,7 +433,7 @@ KillerPDF 不會建立兩個已安裝的複本。</sys:String>
     <sys:String x:Key="Str_Sign_Contact">聯絡方式（選填）</sys:String>
     <sys:String x:Key="Str_Sign_VisibleAppearance">顯示可見簽名</sys:String>
     <sys:String x:Key="Str_Sign_AppearanceText">簽名文字</sys:String>
-    <sys:String x:Key="Str_Sign_AppearanceDefault">數位簽署者：{name}&#10;日期：{date}&#10;原因：{reason}&#10;位置：{location}</sys:String>
+    <sys:String x:Key="Str_Sign_AppearanceDefault">數位簽署者：{name}&#10;日期：{rocdate}&#10;原因：{reason}&#10;位置：{location}</sys:String>
     <sys:String x:Key="Str_Sign_Page">頁次</sys:String>
     <sys:String x:Key="Str_Sign_Position">位置</sys:String>
     <sys:String x:Key="Str_Sign_BottomLeft">左下角</sys:String>

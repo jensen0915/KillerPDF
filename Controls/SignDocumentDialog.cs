@@ -379,11 +379,17 @@ namespace KillerPDF
                 _appearanceText.Text, L("Str_Sign_PreviewSigner"));
         }
 
-        private string ExpandAppearanceText(string template, string signerName) => template
-            .Replace("{name}", signerName, StringComparison.OrdinalIgnoreCase)
-            .Replace("{date}", DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase)
-            .Replace("{reason}", _reasonBox.Text ?? "", StringComparison.OrdinalIgnoreCase)
-            .Replace("{location}", _locationBox.Text ?? "", StringComparison.OrdinalIgnoreCase);
+        // {rocdate} is the Taiwanese form of {date} (115/12/08 10:00); the zh-TW default uses it.
+        private string ExpandAppearanceText(string template, string signerName)
+        {
+            DateTime now = DateTime.Now;
+            return template
+                .Replace("{name}", signerName, StringComparison.OrdinalIgnoreCase)
+                .Replace("{rocdate}", OfficeDateText.SignatureStamp(now, rocYear: true), StringComparison.OrdinalIgnoreCase)
+                .Replace("{date}", OfficeDateText.SignatureStamp(now, rocYear: false), StringComparison.OrdinalIgnoreCase)
+                .Replace("{reason}", _reasonBox.Text ?? "", StringComparison.OrdinalIgnoreCase)
+                .Replace("{location}", _locationBox.Text ?? "", StringComparison.OrdinalIgnoreCase);
+        }
 
         private bool TryBuildVisibleAppearance(X509Certificate2 certificate,
             out PdfSigner.VisibleSignatureInfo? appearance)

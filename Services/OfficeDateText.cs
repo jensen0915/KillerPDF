@@ -29,4 +29,16 @@ internal static class OfficeDateText
             date.Year - RocEpochYear, date.Month, date.Day);
         return true;
     }
+
+    /// <summary>
+    /// The date and time a visible digital signature shows: 2026-12-08 10:00 for the {date}
+    /// placeholder, 115/12/08 10:00 for {rocdate}. Both ignore the Windows region calendar, so the
+    /// Gregorian form never turns into 115-12-08 and the ROC form never subtracts 1911 twice.
+    /// </summary>
+    internal static string SignatureStamp(DateTime local, bool rocYear)
+    {
+        string time = local.ToString("HH:mm", CultureInfo.InvariantCulture);
+        if (rocYear && TryFormat(local, rocYear: true, out string rocDate)) return $"{rocDate} {time}";
+        return local.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " " + time;
+    }
 }

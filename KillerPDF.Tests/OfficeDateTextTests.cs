@@ -1,3 +1,4 @@
+using System.Globalization;
 using KillerPDF.Services;
 using Xunit;
 
@@ -27,5 +28,34 @@ public sealed class OfficeDateTextTests
     {
         Assert.False(OfficeDateText.TryFormat(new DateTime(1911, 12, 31), rocYear: true, out string text));
         Assert.Equal("", text);
+    }
+
+    [Fact]
+    public void SignatureStampHasGregorianAndRocForms()
+    {
+        var signedAt = new DateTime(2026, 12, 8, 10, 0, 0);
+        Assert.Equal("2026-12-08 10:00", OfficeDateText.SignatureStamp(signedAt, rocYear: false));
+        Assert.Equal("115/12/08 10:00", OfficeDateText.SignatureStamp(signedAt, rocYear: true));
+    }
+
+    [Fact]
+    public void SignatureStampIgnoresTheTaiwanRegionCalendar()
+    {
+        // Windows set to the Republic of China calendar must not turn {date} into 115-12-08 or
+        // make {rocdate} subtract 1911 a second time.
+        var previous = CultureInfo.CurrentCulture;
+        var taiwan = (CultureInfo)CultureInfo.GetCultureInfo("zh-TW").Clone();
+        taiwan.DateTimeFormat.Calendar = new TaiwanCalendar();
+        try
+        {
+            CultureInfo.CurrentCulture = taiwan;
+            var signedAt = new DateTime(2026, 12, 8, 21, 5, 0);
+            Assert.Equal("2026-12-08 21:05", OfficeDateText.SignatureStamp(signedAt, rocYear: false));
+            Assert.Equal("115/12/08 21:05", OfficeDateText.SignatureStamp(signedAt, rocYear: true));
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previous;
+        }
     }
 }
