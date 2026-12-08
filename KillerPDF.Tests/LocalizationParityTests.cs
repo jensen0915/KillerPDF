@@ -51,6 +51,23 @@ public sealed class LocalizationParityTests
     }
 
     [Fact]
+    public void LineBreaksInStringsAreKept()
+    {
+        // XAML folds a line break in element text into a space unless the element preserves
+        // whitespace, so a multi-line string without xml:space="preserve" shows on one line.
+        foreach (var file in Directory.GetFiles(StringsDirectory, "*.xaml"))
+        {
+            var folded = XDocument.Load(file, LoadOptions.PreserveWhitespace).Root!.Elements()
+                .Where(e => e.Attribute(Xaml + "Key") is not null && e.Value.Contains('\n')
+                    && (string?)e.Attribute(XNamespace.Xml + "space") != "preserve")
+                .Select(e => e.Attribute(Xaml + "Key")!.Value)
+                .ToList();
+            Assert.True(folded.Count == 0,
+                $"{Path.GetFileName(file)} has line breaks that XAML folds into spaces: {string.Join(", ", folded)}");
+        }
+    }
+
+    [Fact]
     public void Issue227SharedSurfacesHaveResourceKeys()
     {
         var english = ReadStrings(Path.Combine(StringsDirectory, "en-US.xaml"));

@@ -18,6 +18,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 
 - Picked from upstream v1.9.3 (6de8c011): PDF dates are written in the Gregorian calendar on every Windows region setting. With Windows set to the Republic of China calendar, document, annotation, link and attachment dates came out as `D:115…`, which readers cannot parse. The digital signature date and the fork's own editable-text record get the same fix, and a visible signature's `{date}` now reads `2026-12-08 10:00` on every region setting. PDF 日期在中華民國曆設定下也寫成西元年。
 - Picked from upstream v1.9.6 (fc1242eb, #455): merging, inserting or importing pages from PDFs that Excel for Microsoft 365 exports no longer fails on their zero-size `/ArtBox`; a zero-width or zero-height ArtBox, BleedBox or TrimBox is dropped and the page falls back to its CropBox. Excel 匯出的 PDF 可以合併。
+- The default text of a visible digital signature shows on four lines (signer, date, reason, location) in every language, and the page-copy and print-preview error messages put the error on its own line. XAML folded the line breaks in these three strings into spaces because they did not preserve whitespace. 簽名文字預設值恢復分行。
 
 ### Removed
 
