@@ -950,6 +950,9 @@ namespace KillerPDF
             var res = KillerDialog.Show(this, string.Format(Loc("Str_Dlg_PageOutOfRange"), pages.Count),
                 "KillerPDF", MessageBoxButton.YesNo, MessageBoxImage.Warning);
             if (res != MessageBoxResult.Yes) return;
+            // Fork: rescaling moves the content out from under a redaction mark, so the mark goes.
+            foreach (int page in pages)
+                if (_annotations.TryGetValue(page, out var marked)) marked.RemoveAll(item => item is RedactionMark);
             SaveTempAndReload(keepAnnotations: true, preserveZoom: true,
                 finalizeSavedFile: path => PdfEngineIntegration.NormalizePageDimensions(
                     path, pages, PdfImport.MinAdobePageDim, PdfImport.MaxAdobePageDim));
@@ -983,6 +986,7 @@ namespace KillerPDF
             // temp working copy, so the real path is kept in _originalFile. If there is no real path
             // (e.g. a repaired temp-backed open), fall back to Save As.
             if (string.IsNullOrEmpty(_originalFile)) { SaveAs_Click(this, new RoutedEventArgs()); return; }
+            if (!ConfirmPendingRedaction()) return;
             if (!ConfirmSignatureRemoval(_originalFile!)) return;
             CommitActiveTextBox();
             OfferRescaleOutOfRangePages();   // Adobe page-size guard
@@ -1086,6 +1090,7 @@ namespace KillerPDF
         {
             if (_doc is null || _currentFile is null) { KillerDialog.Show(this, Loc("Str_Msg_OpenFirst")); return; }
             CommitActiveTextBox();
+            if (!ConfirmPendingRedaction()) return;
             var dlg = new Controls.FileDialog(Controls.FileDialogMode.Save)
                           { Filter = Loc("Str_Filter_Pdf") + "|*.pdf", Title = Loc("Str_Dlg_SavePdfAs"),
                             CheckFileExists = false, CheckPathExists = true, RequireFilterExtension = true };
@@ -1197,6 +1202,7 @@ namespace KillerPDF
             if (_doc is null || _currentFile is null) { KillerDialog.Show(this, Loc("Str_Msg_OpenFirst")); return; }
             // Fork: this is offered as "Export compatible PDF copy" for sending documents on. Say what
             // the copy gives up before asking where to put it, and never let it replace the open file.
+            if (!ConfirmPendingRedaction()) return;
             if (KillerDialog.Show(this, Loc("Str_CompatibleExplanation"), Loc("Str_Lbl_Flatten"),
                     MessageBoxButton.OKCancel, MessageBoxImage.Information) != MessageBoxResult.OK) return;
             var dlg = new Controls.FileDialog(Controls.FileDialogMode.Save)
@@ -1305,6 +1311,7 @@ namespace KillerPDF
         {
             if (_doc is null || _currentFile is null) { KillerDialog.Show(this, Loc("Str_Msg_OpenFirst")); return; }
             CommitActiveTextBox();
+            if (!ConfirmPendingRedaction()) return;
             PdfEngineDocumentSession engineSession = EnsureEngineDocumentSession();
             int pageCount = engineSession.PageCount;
             int previewPage = Math.Max(0, Math.Min(PageList.SelectedIndex, pageCount - 1));
@@ -1463,6 +1470,7 @@ namespace KillerPDF
         {
             if (_doc is null || _currentFile is null) { KillerDialog.Show(this, Loc("Str_Msg_OpenFirst")); return; }
             CommitActiveTextBox();
+            if (!ConfirmPendingRedaction()) return;
 
             // The print prep (annotation burn + doc reopen) runs synchronously on the UI thread and
             // freezes it for a moment; yield one render cycle first to keep the click responsive.

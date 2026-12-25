@@ -117,6 +117,22 @@ internal static class EditableTextStore
         return new Restored(update.Build(), restored, keptFixed);
     }
 
+    /// <summary>Drops the boxes' private record from every page, leaving what the pages draw as it is. The
+    /// record repeats the placed text word for word, which a redacted copy must not carry.</summary>
+    internal static byte[] RemovePrivateCopies(byte[] pdf)
+    {
+        var document = PdfDocument.Open(pdf);
+        var update = new PdfIncrementalUpdateBuilder(document);
+        var done = new HashSet<int>();
+        foreach (PageEntry page in PageList(document))
+            foreach (var (form, _) in TextForms(document, page.Resources))
+                if (done.Add(form.Reference.ObjectNumber))
+                    update.ReplaceObject(form.Reference.ObjectNumber, new PdfStream(
+                        new PdfDictionary(form.Stream.Dictionary.Where(e => !e.Key.Equals(Name("PieceInfo")))),
+                        form.Stream.EncodedData.Span));
+        return done.Count > 0 ? update.Build() : pdf;
+    }
+
     // The form stops drawing: no content, no resources (so its font can be dropped), no private
     // data. A tagged form keeps the empty marked-content sequence its structure element points at,
     // and that element's description is cleared so assistive technology does not read old text.

@@ -174,6 +174,9 @@ namespace KillerPDF.Controls
             {
                 switch (annot)
                 {
+                    case RedactionMark mark:
+                        RenderRedactionMark(mark);
+                        break;
                     case TextAnnotation ta:
                         RenderTextAnnotation(ta);
                         break;
@@ -318,6 +321,7 @@ namespace KillerPDF.Controls
             ApplySearchHighlights(pageIndex, _activeCanvas);
             // Flowing text selection quads (#127) live here too - same deal, repaint last.
             ApplyTextSelectionQuads(pageIndex, _activeCanvas);
+            UpdateRedactionBar();
         }
 
         // WPF rejects NaN and infinity for FrameworkElement dimensions. Keep malformed persisted
@@ -979,7 +983,8 @@ namespace KillerPDF.Controls
                 return;
             // Don't intercept clicks on form field overlay controls (TextBox, CheckBox, etc.)
             // - WPF must handle those natively so focus, toggling, and text entry work.
-            if (e.OriginalSource is DependencyObject formSrc && IsFormFieldElement(formSrc))
+            // Fork: except while marking for redaction, where a filled-in field is often what gets covered.
+            if (_currentTool != EditTool.Redact && e.OriginalSource is DependencyObject formSrc && IsFormFieldElement(formSrc))
                 return;
             // Check if click lands inside a PDF link overlay.
             // We do an explicit bounds check rather than relying on WPF hit-testing through
@@ -1303,6 +1308,11 @@ namespace KillerPDF.Controls
 
                 case EditTool.Measure:
                     BeginMeasurement(pageIdx, pos);
+                    e.Handled = true;
+                    break;
+
+                case EditTool.Redact:
+                    BeginRedactionDrag(pos);
                     e.Handled = true;
                     break;
 
@@ -1820,6 +1830,7 @@ namespace KillerPDF.Controls
                     UpdateMeasurement(pos);
                     break;
 
+                case EditTool.Redact when _activePreview is Rectangle:
                 case EditTool.Shape when _activePreview is Rectangle:
                 case EditTool.Highlight when _activePreview is Rectangle:
                 case EditTool.Strikethrough when _activePreview is Rectangle:
@@ -2133,6 +2144,10 @@ namespace KillerPDF.Controls
 
                 case EditTool.FormField when _activePreview is Rectangle fieldRect:
                     CommitFormFieldDrag(pageIdx, fieldRect);
+                    break;
+
+                case EditTool.Redact when _activePreview is Rectangle redactRect:
+                    CommitRedactionDrag(pageIdx, redactRect);
                     break;
 
                 case EditTool.Highlight when _activePreview is Rectangle:

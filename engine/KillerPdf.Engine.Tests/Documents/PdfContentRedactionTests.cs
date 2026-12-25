@@ -2512,11 +2512,9 @@ public sealed class PdfContentRedactionTests
     [InlineData("/Pattern cs /P scn /Fm Do")]
     [InlineData("/M gs 0.9 g 0 0 612 792 re f")]
     [InlineData("/M gs 0.9 g /Fm Do")]
-    [InlineData("2 w 0 0 612 792 re S")]
-    [InlineData("2 w 0 0 612 792 re s")]
     [InlineData("0.9 g 2 w 0 0 612 792 re B")]
     [InlineData("0.9 g 2 w 0 0 612 792 re b*")]
-    [InlineData("0 w 0 0 612 792 re S")]
+    // Fork: a frame that only strokes around the region no longer asks; see Fork/RedactionOutlineTests.
     public void DetailInTheFillOrAtAnEdgeStillAsks(string content) =>
         Assert.Equal(["Vector"], Reasons(content));
 

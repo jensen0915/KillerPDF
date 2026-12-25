@@ -133,7 +133,7 @@ namespace KillerPDF
         // old behavior of rebuilding it (which flickered).
         private void ToggleAnnotBarMinimized()
         {
-            var bar = _textSettingsBar ?? _drawSettingsBar ?? _cropConfirmBar;
+            var bar = _textSettingsBar ?? _drawSettingsBar ?? _cropConfirmBar ?? ActiveViewer.RedactionBar;
             if (bar is null) return;
             _annotBarMinimized = !_annotBarMinimized;
             bar.ClipToBounds = true;
@@ -703,6 +703,7 @@ namespace KillerPDF
                     ShowDrawSettings(bt);
 
                 RebuildCropBarForLocale();
+                if (tool == EditTool.Redact) ShowRedactionBar();
             });
         }
 

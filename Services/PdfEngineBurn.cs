@@ -26,6 +26,14 @@ internal static class PdfEngineBurn
         bool forRasterization = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        // Fork: a redaction mark is a request, not markup. Drawn, it would look like a redaction that
+        // never happened, with the text still underneath.
+        if (annotations.Values.Any(items => items.Any(item => item is RedactionMark)))
+        {
+            annotations = annotations.ToDictionary(page => page.Key,
+                page => page.Value.Where(item => item is not RedactionMark).ToList());
+            if (stamps is null && annotations.Values.All(items => items.Count == 0)) return;
+        }
         if (annotations.Values.Any(items => items.Count > 0))
             PdfEngineIntegration.StripLinkAppearances(path);
         var document = PdfDocument.Open(File.ReadAllBytes(path));

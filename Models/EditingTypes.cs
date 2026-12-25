@@ -4,7 +4,7 @@ using System.Windows.Media;
 
 namespace KillerPDF
 {
-    public enum EditTool { Select, Text, FormField, Highlight, Strikethrough, Underline, Draw, Signature, Image, Crop, Line, Rotate, Shape, Measure }
+    public enum EditTool { Select, Text, FormField, Highlight, Strikethrough, Underline, Draw, Signature, Image, Crop, Line, Rotate, Shape, Measure, Redact }
 
     /// <summary>Sub-mode of the Shapes tool (#127 Phase 3): drag a rectangle or ellipse, or click
     /// out a free-form polygon vertex by vertex.</summary>
@@ -24,6 +24,20 @@ namespace KillerPDF
         // Groups arbitrary annotations so they select and move together (same non-empty id on every
         // member). Independent of PairId. Empty when the annotation isn't grouped.
         public string GroupId { get; set; } = "";
+    }
+
+    /// <summary>
+    /// Fork: an area marked for permanent redaction. Being an annotation, it follows its page through
+    /// undo, page moves and tab switches. Its edges are PDF points in the page's own unrotated space, so
+    /// zoom, rotation and cropping leave it on the content it was drawn over. It is a request, not page
+    /// content: a save, print or export never draws it (PdfEngineBurn).
+    /// </summary>
+    public class RedactionMark : PageAnnotation
+    {
+        public double Left { get; set; }
+        public double Bottom { get; set; }
+        public double Right { get; set; }
+        public double Top { get; set; }
     }
 
     /// <summary>

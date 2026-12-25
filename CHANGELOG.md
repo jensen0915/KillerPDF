@@ -4,6 +4,16 @@ All notable changes to KillerPDF are documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Permanently redact, on the Annotate tab: drag over an ID number, a phone number or a picture, then save a new PDF in which it is gone rather than covered. Text under the marks that also appears on other pages, in form fields or in comments is listed so it can be redacted in the same step, and a copy left in a bookmark or an attachment is reported before the file is saved. The new file is read back first and is not saved if anything is left under the marks. The open document never changes, and saving, printing or exporting with marks still waiting asks first. The redaction itself is the original project's v2.0.1 engine; the tool and its steps are this fork's. 註解分頁新增「永久塗黑」，真正移除個資並另存新檔。
+
+### Changed
+
+- A page with a frame or a table grid can be redacted without becoming an image, as long as none of its lines crosses the marked area. The engine judged the whole box around the lines before, so text in any table cell turned the page into a picture. 表格內的文字塗黑時，頁面不再轉成影像。
+
 ## [1.8.91-office-ux.12] - 2026-12-25 (fork feature release)
 
 ### Added

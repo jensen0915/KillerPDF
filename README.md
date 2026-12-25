@@ -19,6 +19,7 @@ This is a follow-up refinement of KillerPDF 1.8.91 for everyday office documents
 - 原生 WPF 墨跡手寫簽名：可復原上一筆，預設不存到本機。
 - 表單可用 Tab／空白鍵操作，可開關「提示填表欄位」；列印頁碼接受全形數字與頓號。
 - 台灣繁中用語；繁中環境下中文以正黑體輸出，勾選記號改用符號字型。
+- **註解 → 永久塗黑** 把框選的個資從新檔中真正刪除，並找出其他頁的相同文字；原檔不會變更。
 - **檔案 → 匯出相容副本** 產生以頁面影像組成的副本；文字無法選取、表單無法再填，目前文件與未儲存的修改會保留。
 
 [繁中操作說明](OFFICE_UX.md) · [驗證結果與待驗項目](OFFICE_UX_VALIDATION.md) · [發佈方式與目前狀態](PROJECT_STATUS.md) · [從舊版 fork 移植的紀錄](docs/PORT_FROM_FORK.md)

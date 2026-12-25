@@ -41,6 +41,7 @@ namespace KillerPDF
             EditTool.Crop => Cursors.Cross,
             EditTool.Rotate => Cursors.Cross,
             EditTool.Measure => Cursors.Cross,
+            EditTool.Redact => Cursors.Cross,
             _ => Cursors.Arrow
         };
 
@@ -49,7 +50,8 @@ namespace KillerPDF
             // Re-clicking the tool that owns the visible annotate bar tucks the bar away (or brings it
             // back) instead of rebuilding it - no flicker, and a quick way to get it out of the way.
             bool reclickedAnnotTool = !restoringPane && tool == _currentTool && tool == _annotBarTool
-                && (_textSettingsBar is not null || _drawSettingsBar is not null || _cropConfirmBar is not null);
+                && (_textSettingsBar is not null || _drawSettingsBar is not null || _cropConfirmBar is not null
+                    || ActiveViewer.RedactionBar is not null);
             if (reclickedAnnotTool)
             {
                 ClearOfficePresets();   // re-choosing Add text means a plain box, not the pending date
@@ -136,6 +138,13 @@ namespace KillerPDF
                 HideCropConfirmBar();
             else if (_cropConfirmBar is null)
                 ShowDefaultCropBox();
+
+            if (tool != EditTool.Redact)
+                HideRedactionBar();
+            else if (ActiveViewer.RedactionBar is null)
+                ShowRedactionBar();
+            else
+                ActiveViewer.UpdateRedactionBar();   // another tab came to the front
 
             // NOTE: deliberately NOT reflowing the toolbar here. Reflowing on every tool switch at a narrow
             // width visibly thrashes the whole bar. The active-tool protection still runs on resize (the

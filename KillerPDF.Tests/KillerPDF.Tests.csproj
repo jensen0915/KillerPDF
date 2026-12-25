@@ -87,6 +87,8 @@
     <Compile Include="..\Services\VerticalTextLayout.cs" Link="Services\VerticalTextLayout.cs" />
     <Compile Include="..\Services\TextFontDefaults.cs" Link="Services\TextFontDefaults.cs" />
     <Compile Include="..\Services\EditableTextStore.cs" Link="Services\EditableTextStore.cs" />
+    <Compile Include="..\Services\RedactionJob.cs" Link="Services\RedactionJob.cs" />
+    <Compile Include="..\Services\InstalledPdfFontResolver.cs" Link="Services\InstalledPdfFontResolver.cs" />
     <Compile Include="..\Packaging\KillerLauncher\PortableProcessIdentity.cs" Link="Packaging\PortableProcessIdentity.cs" />
     <Compile Include="..\Packaging\KillerLauncher\InstallerPrerequisitePolicy.cs" Link="Packaging\InstallerPrerequisitePolicy.cs" />
     <Compile Include="..\Packaging\KillerLauncher\PortableLauncherPolicy.cs" Link="Packaging\PortableLauncherPolicy.cs" />

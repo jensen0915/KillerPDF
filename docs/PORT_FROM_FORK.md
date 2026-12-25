@@ -193,7 +193,7 @@ fork 自有 commit：`f2bc1a7` CJK 與 Edge 相容、`781558a` 發佈 workflow�
 - 未挑入：`fda9a131` (本分支的解析器不會走到那段修復)、`1e883988` (本分支沒有註解面板)、`065c7014` 的 Office 轉檔部分 (本分支沒有 Word/Excel 轉 PDF)、`8d8c5792` 的存檔失敗清理 (本分支的存檔流程沒有對應程式)。
 - 影響：內網網站的 PDF，以及只能透過 proxy 上網的環境，無法再用 `killerpdf://` 連結開啟。
 
-## 引擎換成原專案 v2.0.1 (2026-12-25，未發佈)
+## 引擎換成原專案 v2.0.1 (2026-12-25，於 1.8.91-office-ux.12 發佈)
 
 `engine/` 整個換成原專案 v2.0.1 的內容，取代原本 1.8.91 的引擎加逐項挑入。介面、辦公工具列與 PDFium 顯示都沒有動。
 
@@ -208,6 +208,7 @@ fork 自有 commit：`f2bc1a7` CJK 與 Edge 相容、`781558a` 發佈 workflow�
 | `Signing/PdfDetachedSignatureWriter.cs`、`Signing/PdfSignatureOptions.cs` | 可見簽章的文字可指定內嵌字型，中文不會變成問號 | `SignatureAppearanceFontTests` |
 | `Authoring/PdfEmbeddedTrueTypeFontFactory.cs` | 字型有用到自訂編碼對照表時，依內容命名，避免 Adobe Reader 顯示方框 | `EncodingMapNameTests`，另改原專案 `PdfEmbeddedTrueTypeFontFactoryTests` 的一個斷言 |
 | `Documents/PdfFormWidgetReader.cs` | 表單對齊 `/Q` 格式錯誤時當作靠左或取最接近的值，不讓整頁欄位失敗 | `FormAlignmentTests` |
+| `Documents/PdfContentRedaction.cs` (`IsOutlineAroundRegions`) | 塗黑時，只描邊的外框或格線如果沒有線條碰到塗黑範圍就保留，不必整頁轉成影像。ux.12 之後加入 | `RedactionOutlineTests`，另從原專案 `PdfContentRedactionTests.DetailInTheFillOrAtAnEdgeStillAsks` 移除 3 個外框案例 |
 
 `TaiwanCalendarDateTests` 沒有對應的修改，只確認民國曆設定下日期仍以西元寫入。
 
@@ -220,7 +221,7 @@ fork 自有 commit：`f2bc1a7` CJK 與 Edge 相容、`781558a` 發佈 workflow�
 ### 下次升級引擎的步驟
 
 1. 用原專案的標籤覆蓋 `engine/` 與 `third_party/OpenJPEG` 的上述檔案，保留 `engine/KillerPdf.Engine.Tests/Fork/`。
-2. 補回上表 3 處修改和 2 個專案檔的差異。
+2. 補回上表的修改和 2 個專案檔的差異。
 3. 建置，依錯誤調整 App。跑引擎與 App 的全部測試。
 4. 打包可攜版。payload 清單有差異時，更新 `build/payload-files.txt`。
 

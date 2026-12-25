@@ -145,6 +145,7 @@ namespace KillerPDF
             OfficeTool(note, "Str_Lbl_Draw", EditTool.Draw, ToolDraw_Click);
             OfficeTool(note, "Str_Lbl_Image", EditTool.Image, ToolImage_Click);
             OfficeTool(note, "Str_Lbl_Measure", EditTool.Measure, ToolMeasure_Click);
+            OfficeTool(note, "Str_Lbl_Redact", EditTool.Redact);
             note.Items.Add(OfficeButton("Str_Lbl_Clear", ClearAllAnnotations_Click));
 
             var pages = _officeTaskBars[3];
@@ -295,7 +296,7 @@ namespace KillerPDF
             if (!_officeToolbarBuilt) return;
             if (tool is EditTool.Text or EditTool.Signature or EditTool.FormField) ShowOfficeTask(1);
             else if (tool is EditTool.Highlight or EditTool.Line or EditTool.Shape or EditTool.Draw
-                     or EditTool.Image or EditTool.Measure) ShowOfficeTask(2);
+                     or EditTool.Image or EditTool.Measure or EditTool.Redact) ShowOfficeTask(2);
             else if (tool is EditTool.Crop) ShowOfficeTask(3);
             UpdateOfficeToolHighlight();
         }

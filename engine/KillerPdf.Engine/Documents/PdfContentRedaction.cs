@@ -2876,6 +2876,22 @@ public static partial class PdfContentRedaction
                 return regions.Where(region => Overlaps(visible, region)).All(region => Inside(region, visible));
             }
 
+            // Fork: a frame or a table grid paints its lines and nothing between them, so a region that no line
+            // reaches, such as the text in a cell, has none of the path under it and the path stays as it is.
+            // Only straight strokes are judged by their lines. The bounds of each line are widened once more by
+            // the stroke, by a square corner's reach, or by the full miter reach where a line runs at an angle.
+            bool IsOutlineAroundRegions(PdfContentInstruction paint, PdfContentBounds bounds)
+            {
+                if (paint.Operator is not ("S" or "s") || pendingClip || state.SoftMasked
+                    || pendingPath.Any(segment => segment.Operator is not ("m" or "l" or "h" or "re"))) return false;
+                double thickness = Math.Abs(state.LineWidth)
+                    * (Math.Abs(state.Ctm.A) + Math.Abs(state.Ctm.B) + Math.Abs(state.Ctm.C) + Math.Abs(state.Ctm.D));
+                PdfContentBounds[] lines = [.. StrokeEdges(bounds, paint.Operator)];
+                bool square = lines.All(line => Math.Min(line.Width, line.Height) <= thickness + 1e-6);
+                return !lines.Any(line => regions.Any(region => Overlaps(
+                    Visible(StrokeBounds(line, square ? state with { MiterLimit = 1 } : state)), region)));
+            }
+
             void PaintPath(PdfContentInstruction paint)
             {
                 PdfContentBounds bounds = pathPoints.Count == 0 ? default : new PdfContentBounds(
@@ -2942,7 +2958,7 @@ public static partial class PdfContentRedaction
                 }
                 else if (painted && regions.Any(region => Overlaps(paintedBounds, region))
                     && PaintedParts(stroked).Any(part => regions.Any(region => Overlaps(part, region)))
-                    && !IsPlainBackground(paint, bounds))
+                    && !IsPlainBackground(paint, bounds) && !IsOutlineAroundRegions(paint, bounds))
                 {
                     Reasons.Add("Vector");
                     output.AddRange(pendingPath);

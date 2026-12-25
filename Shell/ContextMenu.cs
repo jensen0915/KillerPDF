@@ -383,6 +383,10 @@ namespace KillerPDF
         // CoverAnnotation must be matched before HighlightAnnotation since it derives from it.
         private static PageAnnotation? CloneAnnotation(PageAnnotation a) => a switch
         {
+            RedactionMark r => new RedactionMark
+            {
+                PageIndex = r.PageIndex, Left = r.Left, Bottom = r.Bottom, Right = r.Right, Top = r.Top
+            },
             CoverAnnotation c => new CoverAnnotation
             {
                 PageIndex = c.PageIndex,
