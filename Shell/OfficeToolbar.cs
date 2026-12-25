@@ -79,6 +79,11 @@ namespace KillerPDF
             row.Children.Add(OfficeButton("Str_Menu_SaveAs", SaveAs_Click, shortcut: "Ctrl+Shift+S", glyph: ""));
             row.Children.Add(OfficeButton("Str_Lbl_Print", Print_Click, shortcut: "Ctrl+P", glyph: ""));
             row.Children.Add(OfficeButton("Str_Lbl_Undo", Undo_Click, shortcut: "Ctrl+Z", glyph: ""));
+            // Last of the file commands, away from Save. Same as Ctrl+W: it asks before dropping changes.
+            var close = OfficeButton("Str_Lbl_Close", CloseFile_Click, glyph: "");
+            close.ToolTip = Loc("Str_TT_CloseFile");
+            AutomationProperties.SetName(close, Loc("Str_KS_CloseFile"));   // not the window's own Close
+            row.Children.Add(close);
             var divider = new Border { Width = 1, Margin = new Thickness(10, 6, 10, 6) };
             divider.SetResourceReference(Border.BackgroundProperty, "CardBorderBrush");
             row.Children.Add(divider);

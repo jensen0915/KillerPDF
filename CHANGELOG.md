@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 
 ## [Unreleased]
 
+### Added
+
+- A Close button at the end of the office toolbar's file commands closes the current PDF. It does the same as Ctrl+W and the File menu's Close, so it asks first when there are unsaved changes, and it is greyed out when no PDF is open. 工具列新增「關閉」按鈕，可關閉目前的 PDF。
+
 ### Changed
 
 - The PDF engine, which opens, edits, saves, merges, fills and signs files, is now the original project's v2.0.1 engine instead of the one from v1.8.91. Pages are still drawn with PDFium and the interface is the same. Three fork changes were carried over: Chinese text in a visible signature, encoding maps named after their contents so Adobe Reader does not show boxes, and form fields that stay readable when their alignment entry is malformed. The engine's optional ONNX OCR is left out, so no new package is added. The engine is licensed MPL-2.0 from this version; the app stays GPLv3. PDF 引擎換成原專案 v2.0.1，畫面顯示與操作介面不變。
