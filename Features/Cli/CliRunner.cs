@@ -710,8 +710,7 @@ namespace KillerPDF.Features
                     }
                     int rot = rotations != null && idx < rotations.Length ? rotations[idx] : 0;
                     if (rot != 0) (raw, w, h) = BitmapHelpers.RotateBitmap(raw, w, h, rot);
-                    var bs = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, raw, w * 4);
-                    bs.Freeze();
+                    var bs = PrintColorConverter.CreatePageBitmap(raw, w, h);   // opaque, like the print window (#557)
                     bitmaps.Add((bs, w, h));
                 }
             }

@@ -1327,8 +1327,7 @@ namespace KillerPDF
                         int w = pr.GetPageWidth(), h = pr.GetPageHeight();
                         var pixels = KillerPDF.Services.PdfiumInterop.RenderPageWithAnnotations(_renderPath, idx, w, h)
                             ?? pr.GetImage();
-                        var bs = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, w * 4);   // #141
-                        bs.Freeze();
+                        var bs = PrintColorConverter.CreatePageBitmap(pixels, w, h);   // #141, #557
                         hiPages[idx] = bs; hiW[idx] = w; hiH[idx] = h;
                         int shown = done;
                         try { statusText.Dispatcher.Invoke(() => statusText.Text = string.Format(S("Str_Print_Preparing"), shown, total)); }

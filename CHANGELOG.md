@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 ### Fixed
 
 - Picked from upstream v2.0.0 (7169920d): an image watermark from Stamp stays upright in the saved, exported and printed file instead of coming out upside down, on turned pages too. The preview already showed it upright. 圖片浮水印存檔、匯出與列印後不再上下顛倒。
+- Ported from upstream v1.9.10 (5ae2cf0a, #557): print jobs, from the print window and the command line, send each page as an opaque image instead of one with a transparency channel, which some printer apps, such as Canon's print helper on the Windows IPP Class Driver, crashed on while Windows showed the job as printed. If the usual page renderer fails, the fallback's see-through paper is filled with white first, so it does not print black. 列印改送不透明的頁面圖，避免部分印表機程式當掉、Windows 卻顯示已列印。
 
 ## [1.8.91-office-ux.11] - 2026-12-08 (fork feature release)
 

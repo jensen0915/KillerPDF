@@ -5,6 +5,31 @@ namespace KillerPDF.Services;
 
 internal static class PrintColorConverter
 {
+    /// <summary>
+    /// Builds the opaque page bitmap a print job carries from rendered 32-bit pixels, which it may
+    /// change. A Bgra32 page became a transparent PNG in the job, which a print support app crashed
+    /// on while Windows showed the job as printed (#557). The fallback renderer leaves bare paper
+    /// transparent, so anything see-through is blended onto white rather than printed black.
+    /// </summary>
+    internal static BitmapSource CreatePageBitmap(byte[] pixels, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(pixels);
+        for (int index = 0; index + 3 < pixels.Length; index += 4)
+        {
+            int alpha = pixels[index + 3];
+            if (alpha == 255) continue;
+            int paper = 255 * (255 - alpha);
+            pixels[index] = (byte)((pixels[index] * alpha + paper + 127) / 255);
+            pixels[index + 1] = (byte)((pixels[index + 1] * alpha + paper + 127) / 255);
+            pixels[index + 2] = (byte)((pixels[index + 2] * alpha + paper + 127) / 255);
+            pixels[index + 3] = 255;
+        }
+        BitmapSource page = BitmapSource.Create(
+            width, height, 96, 96, PixelFormats.Bgr32, null, pixels, checked(width * 4));
+        page.Freeze();
+        return page;
+    }
+
     internal static BitmapSource CreateGrayscaleBitmap(BitmapSource source)
     {
         ArgumentNullException.ThrowIfNull(source);
@@ -23,9 +48,10 @@ internal static class PrintColorConverter
             pixels[index + 2] = gray;
         }
 
+        // An opaque print page stays opaque, so the job carries no alpha channel (#557).
         BitmapSource result = BitmapSource.Create(
             bgra.PixelWidth, bgra.PixelHeight, bgra.DpiX, bgra.DpiY,
-            PixelFormats.Bgra32, null, pixels, stride);
+            source.Format == PixelFormats.Bgr32 ? PixelFormats.Bgr32 : PixelFormats.Bgra32, null, pixels, stride);
         result.Freeze();
         return result;
     }
