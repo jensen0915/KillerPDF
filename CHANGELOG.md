@@ -4,6 +4,12 @@ All notable changes to KillerPDF are documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Picked from upstream v2.0.0 (7169920d): an image watermark from Stamp stays upright in the saved, exported and printed file instead of coming out upside down, on turned pages too. The preview already showed it upright. 圖片浮水印存檔、匯出與列印後不再上下顛倒。
+
 ## [1.8.91-office-ux.11] - 2026-12-08 (fork feature release)
 
 ### Added
