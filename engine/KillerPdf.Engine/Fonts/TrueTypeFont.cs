@@ -9,14 +9,19 @@ public sealed class TrueTypeFont
 {
     private const int MaximumTableCount = 4_096;
     private readonly byte[] _data;
+    private readonly int _directoryOffset;
     private readonly Dictionary<uint, Table> _tables;
     private readonly ICmap _cmap;
     private readonly VariationCmap? _variationCmap;
     private readonly ushort[] _advanceWidths;
 
-    private TrueTypeFont(byte[] data, Dictionary<uint, Table> tables, bool hasCffOutlines)
+    internal bool HasUnicodeCharacterMap { get; private set; }
+
+    private TrueTypeFont(byte[] data, Dictionary<uint, Table> tables, bool hasCffOutlines, bool extraction = false,
+        int directoryOffset = 0)
     {
         _data = data;
+        _directoryOffset = directoryOffset;
         _tables = tables;
         HasCffOutlines = hasCffOutlines;
         Table head = Required("head");
@@ -31,18 +36,42 @@ public sealed class TrueTypeFont
         Descender = S16(hhea, 6);
         GlyphCount = U16(maxp, 4);
         int horizontalMetricCount = U16(hhea, 34);
+        if (extraction && horizontalMetricCount > GlyphCount) horizontalMetricCount = GlyphCount;
         if (GlyphCount == 0 || horizontalMetricCount is < 1 || horizontalMetricCount > GlyphCount)
             throw Error("The horizontal metric count is invalid");
-        _advanceWidths = ReadWidths(hmtx, GlyphCount, horizontalMetricCount);
-        Table cmap = Required("cmap");
-        _cmap = ReadCmap(cmap);
-        _variationCmap = ReadVariationCmap(cmap);
-        PostScriptName = ReadPostScriptName(Required("name"));
+        _advanceWidths = ReadWidths(hmtx, GlyphCount, horizontalMetricCount, extraction);
+        if (extraction && !TryTable("cmap", out _)) _cmap = new EmptyCmap();
+        else
+        {
+            Table cmap = Required("cmap");
+            try { _cmap = ReadCmap(cmap, extraction); }
+            catch (NotSupportedException) when (extraction) { _cmap = new EmptyCmap(); }
+            _variationCmap = ReadVariationCmap(cmap);
+        }
+        PostScriptName = extraction && !TryTable("name", out _) ? "EmbeddedFont" : ReadPostScriptName(Required("name"));
 
         if (TryTable("OS/2", out Table os2) && os2.Length >= 10)
             EmbeddingFlags = U16(os2, 8);
         if (TryTable("post", out Table post) && post.Length >= 8)
             ItalicAngle = S32(post, 4) / 65536d;
+        DeclaredStyle = ReadDeclaredStyle(head);
+    }
+
+    private TrueTypeFontStyle ReadDeclaredStyle(Table head)
+    {
+        if (!TryTable("OS/2", out Table os2) || os2.Length < 64 || head.Length < 46)
+            return TrueTypeFontStyle.Unknown;
+        ushort version = U16(os2, 0);
+        if (version > 5) return TrueTypeFontStyle.Unknown;
+        ushort selection = U16(os2, 62);
+        ushort macStyle = U16(head, 44);
+        bool italic = (selection & 0x0001) != 0;
+        bool bold = (selection & 0x0020) != 0;
+        if (italic != ((macStyle & 0x0002) != 0) || bold != ((macStyle & 0x0001) != 0)
+            || ((selection & 0x0040) != 0 && (italic || bold)))
+            return TrueTypeFontStyle.Unknown;
+        if (version >= 4 && (selection & 0x0200) != 0) return TrueTypeFontStyle.Oblique;
+        return italic ? TrueTypeFontStyle.Italic : TrueTypeFontStyle.Normal;
     }
 
     /// <summary>Gets the font's PostScript name.</summary>
@@ -61,6 +90,8 @@ public sealed class TrueTypeFont
     public ushort EmbeddingFlags { get; }
     /// <summary>Gets the italic angle in counterclockwise degrees from vertical.</summary>
     public double ItalicAngle { get; }
+    /// <summary>Gets the style declared by the font's OS/2 and head flags.</summary>
+    public TrueTypeFontStyle DeclaredStyle { get; }
     /// <summary>Gets whether the font permits embedding.</summary>
     public bool EmbeddingAllowed => (EmbeddingFlags & 0x0202) == 0;
     /// <summary>Gets whether the font permits subset embedding.</summary>
@@ -72,34 +103,90 @@ public sealed class TrueTypeFont
 
     /// <summary>Loads and validates an OpenType font with TrueType or CFF outlines.</summary>
     public static TrueTypeFont Load(ReadOnlyMemory<byte> source)
+        => LoadCore(source.ToArray(), false);
+
+    internal static TrueTypeFont LoadForExtraction(ReadOnlyMemory<byte> source, string? preferredName = null)
+        => LoadCore(source.ToArray(), true, preferredName);
+
+    internal static TrueTypeFont LoadOwnedForExtraction(byte[] source)
+        => LoadCore(source, true);
+
+    private static TrueTypeFont LoadCore(byte[] data, bool extraction, string? preferredName = null)
     {
-        byte[] data = source.ToArray();
         if (data.Length < 12)
             throw Error("The font is shorter than an sfnt header");
-        uint scaler = ReadU32(data, 0);
+        if (extraction && ReadU32(data, 0) == Tag("ttcf"))
+            return LoadCollectionFace(data, preferredName);
+        return LoadFace(data, 0, extraction);
+    }
+
+    // A TrueType collection embedded as one font program holds several faces whose table offsets
+    // are relative to the whole file. Use the face whose PostScript name matches the PDF font,
+    // otherwise the first face that loads.
+    private static TrueTypeFont LoadCollectionFace(byte[] data, string? preferredName)
+    {
+        uint count = ReadU32(data, 8);
+        if (count is 0 or > 1024 || 12L + count * 4L > data.Length)
+            throw Error("The font collection header is invalid");
+        string? wanted = FaceKey(preferredName);
+        TrueTypeFont? first = null;
+        FormatException? failure = null;
+        for (int index = 0; index < (int)count; index++)
+        {
+            uint directory = ReadU32(data, 12 + index * 4);
+            if (directory > data.Length - 12) continue;
+            try
+            {
+                TrueTypeFont face = LoadFace(data, (int)directory, true);
+                if (wanted is null || FaceKey(face.PostScriptName) == wanted) return face;
+                first ??= face;
+            }
+            catch (FormatException exception) { failure ??= exception; }
+        }
+        return first ?? throw (failure ?? Error("The font collection has no readable face"));
+    }
+
+    private static string? FaceKey(string? name)
+    {
+        if (string.IsNullOrEmpty(name)) return null;
+        if (name.Length > 7 && name[6] == '+') name = name[7..];
+        var key = new StringBuilder(name.Length);
+        foreach (char c in name)
+            if (char.IsAsciiLetterOrDigit(c)) key.Append(char.ToUpperInvariant(c));
+        return key.Length == 0 ? null : key.ToString();
+    }
+
+    private static TrueTypeFont LoadFace(byte[] data, int directory, bool extraction)
+    {
+        uint scaler = ReadU32(data, directory);
         bool hasCffOutlines = scaler == Tag("OTTO");
         if (!hasCffOutlines && scaler is not 0x00010000 && scaler != Tag("true"))
             throw Error("The file is not a supported OpenType font");
 
-        int tableCount = ReadU16(data, 4);
-        if (tableCount is < 1 or > MaximumTableCount || 12L + tableCount * 16L > data.Length)
+        int tableCount = ReadU16(data, directory + 4);
+        if (tableCount is < 1 or > MaximumTableCount || directory + 12L + tableCount * 16L > data.Length)
             throw Error("The sfnt table directory is invalid");
         var tables = new Dictionary<uint, Table>();
         for (int index = 0; index < tableCount; index++)
         {
-            int record = 12 + index * 16;
+            int record = directory + 12 + index * 16;
             uint tag = ReadU32(data, record);
             uint offset = ReadU32(data, record + 8);
             uint length = ReadU32(data, record + 12);
             if (offset > data.Length || length > data.Length - offset)
+            {
+                // Damaged embedded directories can end in a garbage record. Skip it; a required
+                // table that is really missing still fails when the face reads it.
+                if (extraction) continue;
                 throw Error($"Font table {TagText(tag)} points outside the file");
+            }
             if (!tables.TryAdd(tag, new Table((int)offset, (int)length)))
                 throw Error($"Font table {TagText(tag)} is duplicated");
         }
         if (hasCffOutlines && !tables.ContainsKey(Tag("CFF "))
             && !tables.ContainsKey(Tag("CFF2")))
             throw Error("An OTTO font has no CFF or CFF2 outline table");
-        return new TrueTypeFont(data, tables, hasCffOutlines);
+        return new TrueTypeFont(data, tables, hasCffOutlines, extraction, directory);
     }
 
     /// <summary>Maps a valid Unicode scalar to a glyph identifier, or zero when unmapped.</summary>
@@ -109,6 +196,98 @@ public sealed class TrueTypeFont
             throw new ArgumentOutOfRangeException(nameof(unicodeScalar));
         return _cmap.Map(unicodeScalar);
     }
+
+    /// <summary>
+    /// Maps a PostScript glyph name to a glyph identifier through the font's 'post' table
+    /// (formats 1.0 and 2.0), or returns zero when the name is absent or the table has no names.
+    /// </summary>
+    internal ushort GetGlyphIdByName(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return 0;
+        _postNames ??= ReadPostNames();
+        return _postNames.TryGetValue(name, out ushort glyph) ? glyph : (ushort)0;
+    }
+
+    private Dictionary<string, ushort>? _postNames;
+
+    private Dictionary<string, ushort> ReadPostNames()
+    {
+        var names = new Dictionary<string, ushort>(StringComparer.Ordinal);
+        if (!TryTable("post", out Table post) || post.Length < 32) return names;
+        try
+        {
+            uint format = U32(post, 0);
+            if (format == 0x00010000)
+            {
+                for (int glyph = 0; glyph < Math.Min(GlyphCount, MacGlyphNames.Length); glyph++)
+                    names.TryAdd(MacGlyphNames[glyph], (ushort)glyph);
+            }
+            else if (format == 0x00020000 && post.Length >= 34)
+            {
+                int count = Math.Min((int)U16(post, 32), GlyphCount);
+                int indexStart = 34;
+                if (indexStart + count * 2 > post.Length) return names;
+                var custom = new List<string>();
+                int position = indexStart + U16(post, 32) * 2;
+                while (position < post.Length)
+                {
+                    int length = _data[post.Offset + position];
+                    if (position + 1 + length > post.Length) break;
+                    custom.Add(Encoding.Latin1.GetString(_data, post.Offset + position + 1, length));
+                    position += 1 + length;
+                }
+                for (int glyph = 0; glyph < count; glyph++)
+                {
+                    int index = U16(post, indexStart + glyph * 2);
+                    string? name = index < MacGlyphNames.Length ? MacGlyphNames[index]
+                        : index - MacGlyphNames.Length < custom.Count ? custom[index - MacGlyphNames.Length] : null;
+                    if (name is not null) names.TryAdd(name, (ushort)glyph);
+                }
+            }
+        }
+        catch (FormatException)
+        {
+            // A truncated table keeps the names that were read before the damage.
+        }
+        return names;
+    }
+
+    // The 258 standard Macintosh glyph names that 'post' formats 1.0 and 2.0 index into.
+    private static readonly string[] MacGlyphNames =
+    [
+        ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign",
+        "dollar", "percent", "ampersand", "quotesingle", "parenleft", "parenright", "asterisk",
+        "plus", "comma", "hyphen", "period", "slash", "zero", "one", "two", "three", "four",
+        "five", "six", "seven", "eight", "nine", "colon", "semicolon", "less", "equal",
+        "greater", "question", "at", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L",
+        "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "bracketleft",
+        "backslash", "bracketright", "asciicircum", "underscore", "grave", "a", "b", "c", "d",
+        "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v",
+        "w", "x", "y", "z", "braceleft", "bar", "braceright", "asciitilde", "Adieresis",
+        "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute", "agrave",
+        "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute", "egrave",
+        "ecircumflex", "edieresis", "iacute", "igrave", "icircumflex", "idieresis", "ntilde",
+        "oacute", "ograve", "ocircumflex", "odieresis", "otilde", "uacute", "ugrave",
+        "ucircumflex", "udieresis", "dagger", "degree", "cent", "sterling", "section",
+        "bullet", "paragraph", "germandbls", "registered", "copyright", "trademark", "acute",
+        "dieresis", "notequal", "AE", "Oslash", "infinity", "plusminus", "lessequal",
+        "greaterequal", "yen", "mu", "partialdiff", "summation", "product", "pi", "integral",
+        "ordfeminine", "ordmasculine", "Omega", "ae", "oslash", "questiondown", "exclamdown",
+        "logicalnot", "radical", "florin", "approxequal", "Delta", "guillemotleft",
+        "guillemotright", "ellipsis", "nonbreakingspace", "Agrave", "Atilde", "Otilde", "OE",
+        "oe", "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft", "quoteright",
+        "divide", "lozenge", "ydieresis", "Ydieresis", "fraction", "currency",
+        "guilsinglleft", "guilsinglright", "fi", "fl", "daggerdbl", "periodcentered",
+        "quotesinglbase", "quotedblbase", "perthousand", "Acircumflex", "Ecircumflex",
+        "Aacute", "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis", "Igrave",
+        "Oacute", "Ocircumflex", "apple", "Ograve", "Uacute", "Ucircumflex", "Ugrave",
+        "dotlessi", "circumflex", "tilde", "macron", "breve", "dotaccent", "ring", "cedilla",
+        "hungarumlaut", "ogonek", "caron", "Lslash", "lslash", "Scaron", "scaron", "Zcaron",
+        "zcaron", "brokenbar", "Eth", "eth", "Yacute", "yacute", "Thorn", "thorn", "minus",
+        "multiply", "onesuperior", "twosuperior", "threesuperior", "onehalf", "onequarter",
+        "threequarters", "franc", "Gbreve", "gbreve", "Idotaccent", "Scedilla", "scedilla",
+        "Cacute", "cacute", "Ccaron", "ccaron", "dcroat"
+    ];
 
     /// <summary>Maps a Unicode variation sequence, returning zero when the sequence is unsupported.</summary>
     public ushort GetGlyphId(int unicodeScalar, int variationSelector)
@@ -140,7 +319,40 @@ public sealed class TrueTypeFont
         return result;
     }
 
-    /// <summary>Gets a glyph advance width normalized to 1,000 PDF text units.</summary>
+    /// <summary>The glyphs of one line in the order they are drawn from left to right. Hebrew is put
+    /// in the order it is seen, and a bracket inside it draws its mirror image when the font has one;
+    /// every glyph still copies as what was typed. Widths do not depend on the order, so measuring
+    /// keeps using <see cref="MapText"/>.</summary>
+    internal IReadOnlyList<FontGlyphMapping> MapVisualText(string line)
+    {
+        ArgumentNullException.ThrowIfNull(line);
+        if (!PdfBidiText.HasRightToLeft(line)) return MapText(line);
+        var result = new List<FontGlyphMapping>(line.Length);
+        foreach ((string drawn, string typed) in PdfBidiText.VisualOrder(line))
+        {
+            if (drawn != typed)
+            {
+                ushort mirror = GetGlyphId(char.ConvertToUtf32(drawn, 0));
+                if (mirror != 0)
+                {
+                    result.Add(new FontGlyphMapping(mirror, typed, Mirrored: true));
+                    continue;
+                }
+            }
+            result.AddRange(MapText(typed));
+        }
+        return result;
+    }
+
+    /// <summary>Gets a glyph's horizontal advance in the original font design units.</summary>
+    public int GetAdvanceWidth(ushort glyphId)
+    {
+        if (glyphId >= _advanceWidths.Length)
+            throw new ArgumentOutOfRangeException(nameof(glyphId));
+        return _advanceWidths[glyphId];
+    }
+
+    /// <summary>Gets a glyph advance width rounded to 1,000 PDF text units.</summary>
     public int GetPdfAdvanceWidth(ushort glyphId)
     {
         if (glyphId >= _advanceWidths.Length)
@@ -151,7 +363,11 @@ public sealed class TrueTypeFont
     }
 
     /// <summary>Builds a deterministic TrueType subset while retaining original glyph identifiers.</summary>
-    public byte[] CreateSubset(IEnumerable<ushort> glyphIds)
+    public byte[] CreateSubset(IEnumerable<ushort> glyphIds) => CreateSubset(glyphIds, hinting: true);
+
+    // hinting false leaves the TrueType instructions out of the subset, for text whose exact
+    // fit to a low-resolution pixel grid matters less than the file's size.
+    internal byte[] CreateSubset(IEnumerable<ushort> glyphIds, bool hinting)
     {
         ArgumentNullException.ThrowIfNull(glyphIds);
         if (HasCffOutlines)
@@ -159,12 +375,17 @@ public sealed class TrueTypeFont
                 "CFF OpenType fonts are embedded in full because CFF subsetting is not yet available.");
         if (!SubsettingAllowed)
             throw new InvalidOperationException($"The embedding permissions in {PostScriptName} prohibit subsetting.");
-        return TrueTypeSubsetter.Create(_data, GlyphCount, glyphIds);
+        if (_directoryOffset != 0)
+            throw new NotSupportedException("Faces read from a font collection are not subset.");
+        return TrueTypeSubsetter.Create(_data, GlyphCount, glyphIds, hinting);
     }
 
-    private ushort[] ReadWidths(Table table, int glyphCount, int metricCount)
+    private ushort[] ReadWidths(Table table, int glyphCount, int metricCount, bool extraction)
     {
-        int required = checked(metricCount * 4 + (glyphCount - metricCount) * 2);
+        // Only the advances are read. Embedded subsets often cut the trailing side-bearing
+        // array short, which viewers accept, so extraction requires just the full metrics.
+        int required = extraction ? checked(metricCount * 4)
+            : checked(metricCount * 4 + (glyphCount - metricCount) * 2);
         if (table.Length < required)
             throw Error("The hmtx table is truncated");
         var widths = new ushort[glyphCount];
@@ -176,7 +397,7 @@ public sealed class TrueTypeFont
         return widths;
     }
 
-    private ICmap ReadCmap(Table cmap)
+    private ICmap ReadCmap(Table cmap, bool extraction = false)
     {
         if (cmap.Length < 4)
             throw Error("The cmap table is truncated");
@@ -184,7 +405,7 @@ public sealed class TrueTypeFont
         if (4L + count * 8L > cmap.Length)
             throw Error("The cmap encoding records are truncated");
 
-        (int Score, int Offset, int Format)? best = null;
+        (int Score, int Offset, int Format, bool Unicode)? best = null;
         for (int index = 0; index < count; index++)
         {
             int record = 4 + index * 8;
@@ -206,24 +427,30 @@ public sealed class TrueTypeFont
                 (0, _, 10) => 430,
                 (0, _, 8) => 420,
                 (3, 1, 4) => 400,
+                // Some embedded subsets file a format 12 table under the BMP record instead of 3,10.
+                (3, 1, 12) when extraction => 395,
                 (0, _, 4) => 350,
                 (3, 1, 6) => 340,
                 (0, _, 6) => 330,
                 (0, _, 0) => 320,
                 (0, _, 2) => 310,
+                (3, 0, 4) => 200,
+                (1, 0, 0) when extraction => 100,
+                (1, 0, 6) when extraction => 110,
                 _ => 0
             };
             if (score > 0 && (!best.HasValue || score > best.Value.Score))
-                best = (score, subtable, format);
+                best = (score, subtable, format, platform == 0 || platform == 3 && encoding is 1 or 10);
         }
         if (!best.HasValue)
             throw new NotSupportedException(
                 "The font has no supported Unicode cmap format 0, 2, 4, 6, 8, 10, 12, or 13 subtable.");
+        HasUnicodeCharacterMap = best.Value.Unicode;
         return best.Value.Format switch
         {
             0 => ReadFormat0(best.Value.Offset, cmap),
             2 => ReadFormat2(best.Value.Offset, cmap),
-            4 => ReadFormat4(best.Value.Offset, cmap),
+            4 => ReadFormat4(best.Value.Offset, cmap, extraction),
             6 => ReadFormat6(best.Value.Offset, cmap),
             8 => ReadFormat8(best.Value.Offset, cmap),
             10 => ReadFormat10(best.Value.Offset, cmap),
@@ -397,15 +624,21 @@ public sealed class TrueTypeFont
         return new Format12Cmap(groups);
     }
 
-    private Format4Cmap ReadFormat4(int offset, Table parent)
+    private Format4Cmap ReadFormat4(int offset, Table parent, bool extraction)
     {
         if (offset + 14 > parent.End || ReadU16(_data, offset) != 4)
             throw Error("The cmap format 4 header is truncated");
         int length = ReadU16(_data, offset + 2);
         int segmentCount = ReadU16(_data, offset + 6) / 2;
-        if (length < 16 || offset + length > parent.End || segmentCount < 1
-            || 16 + segmentCount * 8 > length)
+        int minimumLength = checked(16 + segmentCount * 8);
+        if (length < 16 || segmentCount < 1 || minimumLength > length
+            || offset + Math.Min(length, minimumLength) > parent.End)
             throw Error("The cmap format 4 segments are invalid");
+        if (offset + length > parent.End)
+        {
+            if (!extraction) throw Error("The cmap format 4 segments are invalid");
+            length = parent.End - offset;
+        }
         return new Format4Cmap(_data, offset, length, segmentCount, GlyphCount);
     }
 
@@ -559,6 +792,37 @@ public sealed class TrueTypeFont
     private Table Required(string tag) =>
         TryTable(tag, out Table table) ? table : throw Error($"Required font table {tag} is missing");
     private bool TryTable(string tag, out Table table) => _tables.TryGetValue(Tag(tag), out table);
+
+    /// <summary>
+    /// Gets where a glyph's outline starts and ends horizontally, in font design units, from its
+    /// TrueType glyph header. False for an empty glyph, for CFF outlines and for a face read from
+    /// a collection, whose extents are not read here.
+    /// </summary>
+    internal bool TryGetGlyphHorizontalExtent(ushort glyphId, out int xMin, out int xMax)
+    {
+        (xMin, xMax) = (0, 0);
+        if (HasCffOutlines || _directoryOffset != 0 || glyphId >= GlyphCount
+            || !TryTable("head", out Table head) || head.Length < 54
+            || !TryTable("loca", out Table loca) || !TryTable("glyf", out Table glyf))
+            return false;
+        bool longOffsets = S16(head, 50) != 0;
+        int entry = longOffsets ? 4 : 2;
+        if ((glyphId + 2) * entry > loca.Length) return false;
+        long start = longOffsets ? U32(loca, glyphId * 4) : U16(loca, glyphId * 2) * 2L;
+        long end = longOffsets ? U32(loca, glyphId * 4 + 4) : U16(loca, glyphId * 2 + 2) * 2L;
+        if (end - start < 10 || end > glyf.Length) return false;
+        xMin = S16(glyf, (int)start + 2);
+        xMax = S16(glyf, (int)start + 6);
+        return xMax > xMin;
+    }
+
+    /// <summary>Gets the absolute byte range of a table in <see cref="FontData"/>.</summary>
+    internal bool TryGetTableRange(string tag, out int offset, out int length)
+    {
+        bool found = TryTable(tag, out Table table);
+        (offset, length) = (table.Offset, table.Length);
+        return found;
+    }
     private ushort U16(Table table, int offset) =>
         offset >= 0 && offset + 2 <= table.Length ? ReadU16(_data, table.Offset + offset) : throw Error("A font table is truncated");
     private short S16(Table table, int offset) => unchecked((short)U16(table, offset));
@@ -582,6 +846,7 @@ public sealed class TrueTypeFont
 
     private readonly record struct Table(int Offset, int Length) { public int End => Offset + Length; }
     private interface ICmap { ushort Map(int scalar); }
+    private sealed class EmptyCmap : ICmap { public ushort Map(int scalar) => 0; }
     private readonly record struct Format12Group(uint Start, uint End, uint StartGlyph);
     private readonly record struct Format13Group(uint Start, uint End, ushort Glyph);
     private readonly record struct UnicodeRange(int Start, int End);
@@ -792,4 +1057,6 @@ public sealed class TrueTypeFont
 /// <param name="XMax">The maximum horizontal coordinate.</param>
 /// <param name="YMax">The maximum vertical coordinate.</param>
 public readonly record struct TrueTypeBounds(int XMin, int YMin, int XMax, int YMax);
-internal readonly record struct FontGlyphMapping(ushort Glyph, string UnicodeSequence);
+// Mirrored marks a glyph drawn in place of the typed character (a bracket inside right-to-left text),
+// which needs a code of its own so it still copies as what was typed.
+internal readonly record struct FontGlyphMapping(ushort Glyph, string UnicodeSequence, bool Mirrored = false);

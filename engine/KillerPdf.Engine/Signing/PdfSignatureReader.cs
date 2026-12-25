@@ -46,7 +46,13 @@ public static class PdfSignatureReader
     private static readonly PdfName ValueName = Name("V");
 
     /// <summary>Discovers and structurally inspects every signature field in a document.</summary>
-    public static IReadOnlyList<PdfSignatureInfo> Read(PdfDocument document)
+    public static IReadOnlyList<PdfSignatureInfo> Read(PdfDocument document) => Read(document, false);
+
+    /// <summary>
+    /// Discovers every signature field, and with <paramref name="allowRepeatedFields"/> reads a field
+    /// the form lists more than once a single time, as a repairing rewrite does before it drops the repeat.
+    /// </summary>
+    internal static IReadOnlyList<PdfSignatureInfo> Read(PdfDocument document, bool allowRepeatedFields)
     {
         ArgumentNullException.ThrowIfNull(document);
         PdfDictionary catalog = ResolveDictionary(document,
@@ -82,8 +88,13 @@ public static class PdfSignatureReader
                 if (!active.Add(identity))
                     throw new InvalidOperationException("The AcroForm field tree contains a cycle.");
                 if (!visited.Add(identity))
-                    throw new InvalidOperationException(
-                        "The AcroForm field tree references the same field more than once.");
+                {
+                    if (!allowRepeatedFields)
+                        throw new InvalidOperationException(
+                            "The AcroForm field tree references the same field more than once.");
+                    active.Remove(identity);
+                    return;
+                }
             }
             PdfDictionary field = resolvedField.Value as PdfDictionary
                 ?? throw new InvalidOperationException(
@@ -151,7 +162,9 @@ public static class PdfSignatureReader
             ?? throw new InvalidOperationException(
                 $"The signature field '{fieldName}' /V value is not a dictionary.");
         ValidateSignatureDictionaryType(
-            document, signature, $"The signature field '{fieldName}' /V dictionary");
+            document, signature, $"The signature field '{fieldName}' /V dictionary",
+            allowDocumentTimestamp: true);
+        bool isDocumentTimestamp = OptionalName(document, signature, "Type") == "DocTimeStamp";
         string? filter = OptionalName(document, signature, "Filter");
         string? subFilter = OptionalName(document, signature, "SubFilter");
         long[]? range = null;
@@ -184,6 +197,7 @@ public static class PdfSignatureReader
         {
             FieldName = fieldName,
             IsSigned = true,
+            IsDocumentTimestamp = isDocumentTimestamp,
             IsCertificationSignature = signatureReference is not null
                 && certificationObject is not null
                 && signatureReference.ObjectNumber == certificationObject.ObjectNumber
@@ -194,6 +208,11 @@ public static class PdfSignatureReader
             LockedFields = transforms.LockedFields,
             Filter = filter,
             SubFilter = subFilter,
+            SignerName = OptionalText(document, signature, "Name"),
+            Reason = OptionalText(document, signature, "Reason"),
+            Location = OptionalText(document, signature, "Location"),
+            ContactInformation = OptionalText(document, signature, "ContactInfo"),
+            SigningTime = OptionalDate(document, signature, "M"),
             ByteRange = range,
             Contents = contents,
             Cms = cms,
@@ -367,12 +386,17 @@ public static class PdfSignatureReader
         return resolvedSignature.FinalReference;
     }
 
+    // ISO 32000-1 Table 252 makes /Type optional, so a signature dictionary without one is a signature;
+    // a /Type that is present and is not /Sig is not.
     private static void ValidateSignatureDictionaryType(
-        PdfDocument document, PdfDictionary signature, string description)
+        PdfDocument document, PdfDictionary signature, string description,
+        bool allowDocumentTimestamp = false)
     {
-        if (!signature.TryGetValue(Name("Type"), out PdfObject? signatureTypeValue)
-            || Resolve(document, signatureTypeValue) is not PdfName signatureType
-            || signatureType.ValueAsLatin1() != "Sig")
+        if (!signature.TryGetValue(Name("Type"), out PdfObject? signatureTypeValue)) return;
+        if (Resolve(document, signatureTypeValue) is not PdfName signatureType
+            || (signatureType.ValueAsLatin1() != "Sig"
+                && (!allowDocumentTimestamp
+                    || signatureType.ValueAsLatin1() != "DocTimeStamp")))
             throw new InvalidOperationException(
                 $"{description} does not declare /Type /Sig.");
     }
@@ -384,6 +408,26 @@ public static class PdfSignatureReader
         return Resolve(document, value) is PdfName name ? name.ValueAsLatin1()
             : throw new InvalidOperationException($"The signature /{key} value is not a name.");
     }
+
+    // The signer's name, reason, location, contact and signing time are descriptive: whatever cannot be
+    // read costs that value and never the signature. What the signature covers is read strictly elsewhere.
+    private static string? OptionalText(
+        PdfDocument document, PdfDictionary dictionary, string key)
+    {
+        try
+        {
+            return dictionary.TryGetValue(Name(key), out PdfObject? value)
+                && Resolve(document, value) is PdfString text ? DecodeString(text) : null;
+        }
+        catch (Exception error) when (PdfReaderDamage.Is(error))
+        {
+            return null;
+        }
+    }
+
+    private static DateTimeOffset? OptionalDate(
+        PdfDocument document, PdfDictionary dictionary, string key) =>
+        PdfDateText.TryParse(OptionalText(document, dictionary, key), out DateTimeOffset date) ? date : null;
 
     private static PdfDictionary ResolveDictionary(
         PdfDocument document, PdfObject value, string description)

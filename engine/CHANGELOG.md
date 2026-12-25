@@ -1,8 +1,359 @@
-# The KillerPDF.Engine changelog
+# The KillerPDF.Engine Changelog
 
 All notable changes to The KillerPDF.Engine are documented here. Application changes remain in the root [KillerPDF changelog](../CHANGELOG.md).
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2.0.1] - 2026-12-20
+
+The 2.0.1 engine package matches the KillerPDF bugfix release for Linux.
+
+### Changed
+
+- The engine package version stays aligned with KillerPDF. Engine behavior is unchanged.
+
+## [2.0.0] - 2026-12-20
+
+2.0.0 moves text inside a page's content, imports forms whose field names are already in use, and reads a null catalog, page or resource entry as no entry, which ISO 32000-2 says it is.
+
+### Fixed
+
+- Importing a form whose field name is already in use renames the incoming field instead of throwing `NotSupportedException`. The first part of the name takes the next free number, names are compared as text rather than bytes, and a name one form repeats itself stays shared within that form. Whole field names in `getField`, `removeField`, `resetForm`, `submitForm` and `AFSimple_Calculate`, reset, submit and hide actions, and signature locks are updated with it. Adding an authored field under a name that is taken still throws.
+- `PdfSpreadDivider.Divide` keeps one form across both halves: each widget, with the tag that holds it, moves to the half that shows more of it instead of being copied.
+- Importing a tagged form applies its renamed `/DR` fonts and its `/DA` and `/Q` defaults to fields the structure tree reaches first.
+- `PdfIncrementalPageEditor.FailedImportSource` also names the imported document when merging its tags, forms, layers or names fails, not only one of its pages.
+- Parsing leaves out an optional catalog, page or resource entry whose value is `null`, such as `/Annots null`, instead of failing in whatever reads it next. Other dictionaries keep their nulls.
+- Importing a page accepts a `null` inside its `/ProcSet` list, which readers ignore.
+- Compatibility recovery reads a `ToUnicode` map whose keywords run together and leaves out a code that no code space can reach, so the font keeps its own outlines instead of Helvetica (#572).
+- A tiling pattern whose box holds more than 1,024 cells draws only the cells under painted pixels, so a finely patterned frame renders right away (#570).
+- Hebrew in form field values and free text is drawn in reading order with its brackets mirrored, and still copies as typed.
+- `PdfTableOfContentsWriter` counts the contents pages in the page numbers it prints when the document has no page labels.
+- A `PdfRgbColor` saved as JSON reads back with its color instead of black.
+
+### Changed
+
+- `AddFreeText` accepts a `borderWidth` of 0, which draws no frame. A callout still needs a border.
+
+### Added
+
+- `PdfTextMover.Move` moves the line or, with `PdfTextMove.WholeArea`, all the text in an area of a page, as an incremental update. Each glyph is drawn again from its own code, so font, size, color, spacing, drawing order and tags stay the same, and a thin underline goes with its text. It throws `NotSupportedException` when the text can't be read or drawn visibly, or when the page would cover it or cut it off in its new place (#565).
+- `PdfTextLineEdit.KeepRightEdge` ends each new line where the old text ended, as a right-aligned amount needs (#571). `PdfTextLineInspection.Vertical` says that a line starts in a vertical font, whose new text always starts where the old text did.
+- `PdfAnnotationFlattener.Flatten` paints visible markup annotations into their pages from their normal appearances and takes them off, leaving form fields, links and pop-ups. Call it before imposition or another step that rebuilds pages from content, so the marks are kept.
+- `PdfMeasurementCaption.Turn` takes the page's `/Rotate`, so a measurement label reads upright on a turned page.
+- `PdfBidiText` gives the visual order of a line that mixes Hebrew with numbers and Latin text, and the mirror image of a bracket.
+- `PdfDocumentWriteOptions.OmitNullEntries`, with `ReplaceDanglingReferences`, also leaves out a dictionary entry that refers to a null object. It is off by default.
+
+## [1.9.11] - 2026-12-10
+
+1.9.11 reads a document's page tree once, rasterizes runs of strokes on the render's workers, gives zero-width glyphs the direction of their turned baseline, and reads fax line ends that a scan doesn't declare.
+
+### Fixed
+
+- A glyph with no advance width takes its `WritingDirection` from the turned baseline instead of always reading left to right, so a turned label drawn that way groups into one line (#560).
+- `CCITTFaxDecode` accepts end-of-line codes in one- and two-dimensional Group 3 data whose `EndOfLine` is false, as the filter always should, instead of only under compatibility recovery. Redaction can then paint over such a scan instead of needing to replace the page with an image (#499).
+
+### Changed
+
+- A document reads its page tree, `PdfPageInformation` and `PdfPageBoxInformation` once and shares them, so a new `PdfPageRenderer` or `PdfPageContentReader` no longer walks the whole tree again. A page-tree repair starts a fresh read. `PdfPageInformation.Read` now returns a read-only list like `PdfPageBoxInformation.Read`, and reading the pages of a long document leaves about 65 percent less garbage behind, mostly because a small `PdfDictionary` keeps its entries in one array and parsed common names are shared.
+- With `MaximumParallelism` above 1, a run of opaque, normally blended strokes on a plain RGB page is outlined and rasterized on the render's workers and painted in row bands, each stroke through its own mask in content order, so the pixels match a serial render byte for byte. A 300,000-stroke A0 sheet at 7020 pixels wide renders in about 0.9 s instead of 2.4 s on four workers. Painting a stroke mask now visits only each row's covered pixels, through an antialiased clip as well, so the clipped sheet on one worker renders in about 5.6 s instead of 8.8 s.
+
+### Added
+
+- `PdfTextPlacement.BaselineDirection` and `PdfExtractedLetter.BaselineDirection` give the unit vector along the turned baseline.
+- `PdfPageBoxInformation.Read(document, pageIndex)` reads one page's boxes without reading every other page's.
+- `PdfContentRedactionResult.PagesWithUnreadImages` lists the pages replaced by an image that leave out a picture the renderer could not read or a gradient it could not draw, outside the redaction boxes.
+
+## [1.9.10] - 2026-12-08
+
+1.9.10 renders pages that paint a thin frame with a fine repeating pattern, and clearing an area fills it with the color around it.
+
+### Fixed
+
+- A page that draws a thin frame or outline with a fine tiling pattern renders instead of failing with "A tiling pattern requires too many cells". Only the pattern cells under the painted area are drawn, and a page truly filled with too many cells is still refused (#558).
+- `PdfContentRedactionOptions.RemoveOnly` fills what it has to paint, a partly covered picture or a page turned into an image, with the color around the area instead of white. An edge with no single color still clears to white.
+
+### Added
+
+- `PdfContentRedaction.SurroundingColor` gives the color a clearing would fill an area with, read from a page bitmap, so a preview can show it.
+
+## [1.9.9] - 2026-12-05
+
+1.9.9 reads Hebrew and Arabic in reading order, draws the Taiwanese stroke fonts correctly and can clear part of a page without a redaction box.
+
+### Security
+
+- A TrueType glyph built from a chain of compound glyphs stops at 65,536 components or 1,000,000 points. A crafted font could make one glyph exponential work and hang the render.
+
+### Fixed
+
+- Extracted words and lines in Hebrew and Arabic that a PDF draws left to right come back in reading order, so text search and redaction find them. Numbers and Latin letters inside keep their own order, and text already stored in reading order is left alone (#545).
+- Redacting a page whose scan sits in a stamp annotation draws that annotation into the page image, so the scan stays around the redaction boxes instead of leaving only the boxes on a blank page (#499).
+- A page-label range with neither a style nor a prefix reads as empty labels, so page edits on those PDFs no longer fail (#548).
+- DFKai-SB, MingLiU, PMingLiU and the other DynaLab stroke fonts draw correctly instead of as scrambled strokes. The engine runs only these fonts' own TrueType instructions, which put each stroke in place.
+- A thin outline over a letter's own fill in another color keeps its true width at small sizes. A one-pixel minimum painted the whole letter in the outline color.
+
+### Added
+
+- `PdfContentRedactionOptions.RemoveOnly` clears the regions so other content can take their place. Text, images and drawings under them still go, but no box or overlay text is drawn, a partly covered picture turns white there, and annotations, form fields and the XFA packet stay.
+
+## [1.9.8] - 2026-11-28
+
+The 1.9.8 engine package matches the KillerPDF quick bugfix release.
+
+### Changed
+
+- The engine package version stays aligned with KillerPDF. Engine behavior is unchanged.
+
+## [1.9.7] - 2026-11-27
+
+1.9.7 adds page transforms that keep text, keeps removed content out of earlier revisions, and reads tagged and damaged files that used to fail.
+
+### Security
+
+- `PdfRevisionConsolidation.Consolidate` folds an edited document into one revision without unreachable objects. Removing text under a cover uses it, so a deleted glyph can no longer be recovered by cutting the file at an earlier `%%EOF`. Signed documents keep their incremental form.
+- `PdfSignatureVerifier` treats a signer certificate whose extended key usage excludes document signing as untrusted. It accepts the usages Acrobat accepts plus the IETF and Microsoft document-signing purposes.
+
+### Fixed
+
+- `PdfObjectParser` reads a stream whose `/Length` runs past the end of the file up to its `endstream`, as Edge does, and stops the search at the nearest match. An invoice whose images declared too much data rendered as a white page (#531).
+- `PdfOcrSearchableTextWriter` writes the OCR text layer into a tagged PDF as an artifact instead of refusing the file. Tags, links and bookmarks stay as they were (#533).
+- Pages whose image masks carry too much or too little sample data render instead of failing the page.
+- Bold text drawn as fill plus outline keeps its weight at small sizes and no longer goes heavy when zoomed out. Letters outlined in another color keep a visible outline.
+- `PdfSignatureInvalidationWriter` turns a cleared visible signature into a stamp that carries its appearance, so Acrobat still shows it (#505).
+- Editing and merging accept an empty `/Lang` as an unknown language (#532, thanks @andretorresdg).
+
+### Added
+
+- `PdfPageTransformer.Transform` turns, scales or mirrors pages in place with one `PdfPageTransform` matrix each, so text and the structure tree survive. Links and bookmarks move with the page, and other visible annotations are painted in as the page render shows them.
+- `PdfIncrementalPageEditor.SetTextFieldBorder` sets a text field's border color, width and style, and `PdfFormWidgetInfo` reports them as `BorderColor`, `BorderWidth` and `BorderStyle`.
+
+## [1.9.6] - 2026-11-24
+
+### Fixed
+
+- `PdfDateStringValidator` accepts a time zone offset with hours only, `+01` or `+01'`, as ISO 32000-1 7.9.4 allows. A page `/LastModified`, an annotation `/M` or a replacement `/Info` date written that way stopped a merge, an edit or an incremental update (#524, thanks @andretorresdg).
+- `PdfFdfFormData.Read` reads FDF files without a cross-reference table, as pdftk and fdfgen write them, by reading the objects in file order up to the last trailer (#525, thanks @jayhemnani9910).
+- `PdfTextLineEditor` no longer takes a line's font and size from a smaller glyph sitting below its baseline, such as a stray empty-paragraph space that a Word export draws under a title (#431).
+- Tiled JPEG 2000 images decode one tile at a time, so OpenJPEG no longer holds the whole image as 32-bit samples. A 2717 by 3701 scan peaked at 361 MB in 1.9.5 and now peaks at 134 MB.
+
+### Changed
+
+- `PdfTextLineInspection` reports `Bold` and `Italic` from the font descriptor, and `ProgramName`, the name the embedded TrueType program gives itself. `PdfExtractionFont.ProgramName` carries the same name. A line in a font named CIDFont+F2 now reads as Arial-BoldMT (#431).
+
+### Added
+
+- `PdfPrinterColorConversion` converts rendered sRGB pixels to an RGB printer profile with a chosen rendering intent and black-point compensation, and can proof them back to sRGB for a preview (#520).
+
+## [1.9.5] - 2026-11-20
+
+1.9.5 moves the engine to MPL 2.0, decodes JPEG 2000 with OpenJPEG, adds PDF/UA validation and EPUB export, and hardens redaction checks, rendering and damaged-file recovery. The [developer docs](docs/) carry the details.
+
+### Security
+
+- `PdfContentRedaction.FindSurvivingText` reports a redacted word that survives anywhere in the finished file, including destination names, bookmarks, scripts and metadata. It skips only font programs that a font in use names. See [redaction](docs/redaction.md).
+- `PdfNamedDestinationAnonymizer` renames named destinations and repoints every link, bookmark and GoTo action, so a destination name can no longer carry redacted text. See [redaction](docs/redaction.md).
+- Rendering bounds self-painting tiling patterns and nested form drawing per page, so a crafted PDF cannot hang a render. See [rendering](docs/rendering.md).
+- Damaged-file recovery stops after a fixed amount of work and reads a broken object stream once.
+- Encrypted saves get a random document ID instead of one derived from the content.
+- Attachment extraction refuses names Windows would rewrite or treat as devices. See [attachments](docs/attachments.md).
+- The native OpenJPEG library loads only from beside the engine or from System32.
+
+### Fixed
+
+- `PdfIncrementalPageEditor` finds form widgets missing from the AcroForm /Fields list, so removing, filling and flattening them no longer fails with "The AcroForm has no field named". (#466)
+- Form data import skips a name shared by fields of different types instead of stopping. (#466)
+- Redacting a signed PDF keeps the signature widget's appearance. (#505)
+- Comb fields keep their own size, /MaxLen and one row of cells, and form recognition finds a row of three or more boxes as a comb. (#500)
+- A simple font with an embedded CFF (Type1C) program and no /Encoding maps its codes through the CFF program's own Encoding table instead of StandardEncoding, so TeX math symbols no longer draw as digits. (#510)
+- Page import accepts an /Indexed lookup longer than its palette and ignores the extra bytes, validates PDF dates after decoding them as text strings (UTF-16BE or UTF-8 with a BOM), and keeps every imported /EmbeddedFiles entry whose name-tree key repeats, giving each later one its own key. (#455)
+- Attachment reading, editing, redaction, optimization, comparison and annotation editing accept an /EmbeddedFiles name tree whose keys repeat instead of throwing. `PdfAttachmentReader.ExtractAll` numbers repeated destination names as `Name (2).ext` and onward. (#455)
+- `PdfExtractedTextRun.Text` and `PdfExtractedLine.Text` add a space where a word gap separates two glyphs on the baseline with no space glyph, as TeX `TJ` offsets and `Td`-placed table cells do. Structured export keeps each run's style across the added space. (#507, thanks @jayhemnani9910)
+
+### Changed
+
+- The engine is licensed under the Mozilla Public License 2.0 instead of GPLv3. The KillerPDF desktop app remains GPLv3.
+- JPEG 2000 is decoded by OpenJPEG instead of CoreJ2K, with the native decoder bundled for Windows x64, Linux x64 and macOS. See [rendering](docs/rendering.md).
+- `PdfPreflightCheck.ConformanceDeclarations` runs `PdfUaValidator` on a PDF/UA-1 document and reports failures as `Conformance.PdfUa1.<condition>`. (#491)
+- `PdfTableOfContentsWriteOptions.PageWidth` and `PageHeight` are nullable and default to the first page's displayed size, with /Rotate applied. A page too small for the margins and one row falls back to Letter. (#512)
+
+### Added
+
+- `PdfAttachmentInfo.AttachmentKey` identifies one attachment even when several share a name-tree key, and the attachment edit methods accept it. (#455)
+- `PdfUaValidator.Validate` checks PDF/UA-1 against the Matterhorn Protocol 1.1 checkpoints and PDF/UA-2 against the veraPDF PDF/UA-2 machine rules, and never claims full conformance. See [conformance](docs/conformance.md). (#491)
+- PDF to EPUB 3 export with reflowed text, headings and a table of contents. See [exporting](docs/exporting.md). (#493)
+- `PdfPreflightFinding.Arguments` lists the values a finding's message is built from, so an app can localize it. (#506)
+
+## [1.9.4] - 2026-11-15
+
+### Fixed
+
+- `PdfPartialRasterization.Apply` removes the glyphs that lie wholly inside each region, so rasterized text is no longer extractable, and keeps a glyph that crosses a region's edge because the page still draws its outside part. On a document with a structure tree, the image is added as a Figure whose `/Alt` holds the removed words; on an untagged document it stays an artifact. (#369)
+
+## [1.9.3] - 2026-11-15
+
+The 1.9.3 engine adds floating-point rendering, portable profile conversion and initial native-format readers, and writes Gregorian dates on every Windows region.
+
+### Fixed
+
+- Overlapping ICC tables share one decoded-sample limit across intents. (#264)
+- Paragraph replacement preserves supported colored Multiply highlights while retaining opaque-cover checks. (#413)
+- Embedded TrueType fonts with a custom encoding write the required /Type, /CMapName and /CIDSystemInfo entries on their CMap stream, and incremental updates continue a source's cross-reference-stream format instead of appending a classic table.
+- Text fields with automatic font sizing save with a valid appearance while retaining their automatic setting. Unstyled fields stay transparent.
+- Page import preserves optional popup links, saved markup appearances, resource metadata, image-mask precedence and inherited form fonts and alignment. (#455)
+- Compatibility rendering recovers PDFs whose empty layer configuration omits the group list. (#476)
+- Rendering synthesizes missing note and ink appearances and keeps markup geometry in page coordinates.
+- Compatibility text extraction recovers missing non-visibility properties and stray marked-content closing tags while preserving ActualText replacements.
+- Searchable text fits supported TrueType glyph heights to OCR word boxes, keeping short words on their visual lines. (#465)
+- JPX rendering uses codestream precision in strict and compatibility modes while retaining dimension checks.
+- Mesh shadings (types 4 to 7) blend their clipped edges by clip coverage like other paints, while patches, triangles and separate shadings that share an edge still meet without a seam.
+- Repeated partial rasterization preserves form-local image resources, and affected-content counts exclude unpainted paths. (#369)
+- Comment reading includes empty free-text markup without losing annotation-array positions. (#466)
+- Layer flattening removes a page's layer resource entries when the page also draws a Form XObject, so the layers can be unregistered.
+- Hidden caller-authored free-text and stamp annotations can retain editing data without adding tagged reading-order descriptions. (#467)
+- Document, annotation and attachment dates are written with the Gregorian calendar whatever the current culture, so Thai, Arabic and Persian regions no longer write years like 2569. Preflight messages write their numbers with a decimal point.
+
+### Changed
+
+- Embedded TrueType font widths retain fractional metrics. (#472)
+- Color edges in JPEG photos and scans are smoother: subsampled color is blended between its neighbors instead of repeated in blocks, which is most visible on red or blue text over white.
+- Byte rendering shows untagged CMYK through the render's working CMYK profile (CGATS TR 001 by default), evaluating each ink exactly through the profile so it equals the managed result, and fits the RGB to ink inverse to that profile within a 300 percent total ink limit. The PDFium-derived process ink tables are removed. Against them, 300 test pages move by 0.6 delta E 2000 on average and a dense swatch grid by at most 6.1. The color conversion macro accepts a working CMYK profile and converts RGB to gray with the 0.3, 0.59 and 0.11 weights of ISO 32000. (#264)
+- Paths and text are drawn by a new anti-aliasing rasterizer.
+- Free-text and stamp appearances and editable page layers that only draw text are authored in groups that share one subset of each embedded font, up to 256 glyphs per font, instead of embedding a copy of the font in each one.
+
+### Added
+
+- Float32 page and region rendering retains supported source precision through RGB transparency groups, Normal/Multiply/Screen blending, paths, marked content, TrueType text, gradients, scaled or masked images (including natural-size matrix RGB/Gray ICC images with soft masks), fractional edges on unmasked RGB/Gray and ordinary soft-masked images, annotation and saved form-field appearances, including RGB/Gray ICC resource defaults and supported catalog CMYK source profiles. It accepts neutral graphics-state defaults and standard rendering-intent commands, draws scaled scans, stencils and image masks, and diagnoses unsupported features. Process-only CMYK overprint pages keep native float plates bound to the working profile, the catalog OutputIntent or a DefaultCMYK profile; a printer proof of any other overprint page composes its inks in the byte renderer's ink surface, spot plates included, and converts the composed ink precisely. A refused paint stays a NotSupportedException when rows paint in parallel. Output supports sRGB bytes, RGB monitor-profile bytes and premultiplied linear FP16; HDR presentation acceptance is in progress. (#264)
+- Portable ICC conversion and RGB proof rendering support all four intents, compensation, independent paper/black simulation, calibrated gray colors and images, direct RGB/Gray and ICC RGB/Gray/CMYK images with CMYK resource defaults, ordinary Form XObjects, marked content, line styles, device-dependent graphics-state parameters, alpha and luminosity soft masks with backdrops and transfer functions, retained alpha and embedded TrueType text with line positioning, character and word spacing, scale, rise and quote advances. Documents own proof settings with per-view comparison overrides and coherent generation snapshots; named presets validate profile content and retain unavailable selections. Profile inspection reports identity, support and fallback. Separate gamut masks preserve color output; the gamut check measures the printer tables' own round-trip error, so table-based CMYK profiles do not warn colors they print, follows the proof's black-point compensation, and renders classify through a Lab lookup grid built once per printer profile; frames return a viewing copy with out-of-gamut pixels painted flat gray. Bundles a CC0 CMYK viewing profile as the default working CMYK profile, which render options can replace and float frames report with their repair notes. (#264)
+- Portable presentation contracts identify frame generations, display selections, outputs, color states, white levels and profile associations, with policy selecting monitor-conversion ownership and HDR white scaling from observations; a conventional SDR monitor without a profile needs no monitor conversion. (#264)
+- Calibrated grayscale image authoring preserves original samples and source calibration, with bounded 8/16-bit float viewing, precise enlargement, fractional unmasked edges, color-key transparency, soft-mask alpha, natural-size reversed Decode and Matte removal. (#264)
+- Native EPUB support (in development): `EpubDocument` and `PdfReadSnapshot.OpenEpub` provide metadata, text, outlines, local and web or email links, page and region rendering, and explicit conversion to PDF with selectable paper and margins. Layout covers styled text with CSS inheritance, the book's fonts, headings, numbered and bulleted lists, tables with spans and captions, preformatted text, PNG, JPEG and SVG covers, and degrades the way browsers do: unknown CSS and elements are ignored, a chapter that cannot be laid out becomes a labeled diagnosis page, and omitted items carry a stable reason category for hosts to localize. `PdfReadSnapshot.OpenEpubProgressive` lays out the first chapter and paginates the rest on a background thread, with `WaitForPageAsync`, `WaitForNavigationTargetAsync` and `ReleaseLayout`. Long books keep a compact page index, so a jump lays out only the page it needs. Limits are sized for complete works: 16,000,000 characters, 8 MiB chapters, 16,384 outline entries and 128 MiB packages. Full shaping and format coverage remain in progress. (#472)
+- Native DjVu support (in development): `DjvuDocument` and `PdfReadSnapshot.OpenDjvu` provide metadata, text, outlines and page navigation by id, name, title, number or offset, with whole, resized and region rendering of Smmr and JB2 bitonal, grayscale and color IW44, and compound pages. DjVu links are not read. JB2 shape dictionaries decode once per open document, and IW44 photo pages drawn smaller than their size decode at a coarser subsample. Explicit conversion to PDF keeps page images at their stored resolution, located text and bookmarks, leaves out a bookmark that names no page, and replaces a page that cannot be converted with a labeled page, reporting each through diagnostics instead of stopping. A chunk the reader does not know is skipped with an `UnrecognizedChunkSkipped` diagnostic, except `CIDa` producer metadata, which LizardTech encoders and the Internet Archive add to most real books and which is skipped silently. Malformed or oversized data is refused within fixed work and memory limits. Full decoding and format coverage remain in progress. (#472)
+- Supported top-level image placement editing preserves shared resources and unrelated content. Detached assets retain supported raw/Flate/baseline RGB JPEG pixels (JFIF, Adobe, ICC and YCbCr JPEGs keep their bytes), including Flate or JPEG data under an ASCII85 or ASCIIHex layer, RGB ICC data, rendering intent and soft masks across pages, forms, patterns and stamps. App Copy/Cut/Move/Resize/Delete supports Undo/Redo and save/reopen. Portable rectangle and connected-color masks (`PdfRasterSelection`) support tolerance, add/subtract refinement, transparent holes, cancellation and storage limits. `PdfRasterExtraction` turns a selection over a rendered page into a canonical transparent detached image with optional edge feathering, samples a Cut fill color past the antialiased edge, builds the matching fill image, follows the content-copy permission and refuses areas beyond the detached-image limit.
+- Incremental free-text and stamp annotations accept caller-authored appearances with embedded resources and tagged descriptions. (#466)
+- Editable page-content overlays retain bounded editing data and preserve unrelated content, form values and markup when restored. Overlays for many pages are written in one incremental update. (#467)
+
+## [1.9.2] - 2026-11-02
+
+The 1.9.2 engine writes an edited document back under the encryption it was opened with and reads permissions by what their bits really forbid.
+
+### Fixed
+
+- A file that names a security handler but lost its `/Encrypt` entry fails the strict open when its first page with content reads as nothing but holds bytes after a percent sign that cannot be comment text, as ciphertext that begins with that sign does: a control byte that is not whitespace, or 16 bytes or more that are not UTF-8 and are at least a quarter high bytes. Only real content operators count as readable page content. A plain page written as nothing but a comment still opens, in any language and in UTF-8 or Latin-1.
+
+### Changed
+
+- Below revision 3, `PdfDocumentPermissions` reads filling from bit 6, accessibility extraction from bit 5 and assembly from bit 4.
+- A radio field of a repeated name with no state for the new value turns off instead of keeping its old selection.
+- `EncryptUnder` replaces a dangling reference as a plain save does.
+
+### Added
+
+- Added `PdfEncryptionSnapshot`, `PdfDocument.CaptureEncryption`, `PdfDocument.OpenWithEncryption` and `PdfDocumentEncryptionWriter.EncryptUnder`, so a document edited as plain bytes keeps its passwords, recipients, permissions and `/ID` with no file bytes held.
+- Added `PdfDocument.Authenticate`, so one parse serves a password check and the read after it.
+- Added `PdfDocumentPermissions.DeclaresLimits` and a `Stream` overload of `PdfSecurityIndicators.NamesEncryption`.
+- Added `PdfIncrementalPageEditor.FieldsThatKeptTheirValue`, which names a field of a repeated name that could not take a value.
+- Added `PdfContentOperators.IsKnown`, the set of content stream operators.
+- Added `PdfPreflightRunner.Run` and `PdfDocumentInspector.InspectAuthenticated` overloads that take an already opened `PdfDocument`, so a document opened under held encryption is preflighted with no password at hand.
+- Added `PdfPageRasterInformation.ReadBitonalImagePageHints` and `ReadJpegImagePageHints` overloads that take a `CancellationToken` and stop between pages.
+
+## [1.9.1] - 2026-10-31
+
+The 1.9.1 engine clears redacted content from every copy that hides it, edits attachments by key, keeps document details it cannot read, and widens paragraph editing.
+
+### Fixed
+
+- Annotation redaction search reports incomplete appearance text, including recovery fallbacks, without losing readable captions or neighboring matches.
+- Redaction keeps replacement images separate when their source masks or color settings differ, preserving untouched pages.
+- Redaction clears covered pixels, glyphs and paths from other draws of a form or image and from byte-identical copies, including Divide Spreads output, and verifies the written file for them. Annotation structure descriptions leave with the annotation, and a structure tree too deep to clean is refused.
+- Content streams accept a number with a stray minus inside it, as other readers do. The file structure stays strict.
+- Recovery keeps the trailer's `/Root`, `/Info`, `/ID` and `/Encrypt` when the `trailer` keyword is damaged, and a recovered encrypted file reports `IsEncrypted`.
+- Importing queues references instead of recursing, so a very long `/Next` chain no longer fails on depth. An `/OCProperties` with no `/OCGs` declares no layers and no longer stops an import.
+- A malformed bookmark destination or named-destination tree costs only those names, in both the bookmark and link readers.
+- Reading an hours-only date offset such as `+01` works, an unreadable XMP packet is replaced on save, and Type 3 widths go through the font's `/FontMatrix`.
+
+### Changed
+
+- `PdfRedactionSearch.Find` accepts null pages: a page that could not be read keeps its number and has no matches.
+- A rewrite that merges page resources repeats until nothing more merges, and stream identity ignores `/Length`.
+- A full rewrite treats catalog Reader usage rights like a signature: it refuses without `AllowSignatureInvalidation` and removes `/Perms` when allowed. `RemoveEncryption` is exempt, so opening a protected file still works.
+- Reading a named signature no longer requires `/Type`, which is optional, and a bad date or text value costs only that value.
+- A page frame is now one box everywhere: `PdfPageContentReader`, the renderer and redaction all use the crop box cut to the media box.
+
+### Added
+
+- Added `RemoveAttachmentByKey`, `RenameAttachmentByKey`, `ReplaceAttachmentByKey`, `SetAttachmentDescriptionByKey` and `SetAttachmentClassificationByKey` to `PdfIncrementalPageEditor`. Keys match exactly, and the name-based methods now refuse a name that several files share.
+- Added `includeBookmarks` overloads of `AddImportedDocument` and `InsertImportedDocument`, plus `DropTargetBookmarks` and `FailedBookmarksInTarget`, so a damaged outline costs only the document it belongs to.
+- Added `PdfDocumentInformation.UnreadableKeys` and `PdfDocumentMetadata.PreservedInfoKeys`, so a save keeps entries it could not read.
+- Added `ReadLinkAnnotationIndexes` to `PdfLinkReader`, so a caller can reach a link the reader could not parse.
+- Added `PdfParagraphEditor.DefaultBox`, the `PdfParagraphCandidate` members `TextLeft`, `FirstBaseline`, `TextRight`, `FirstLineIndent` and `RowTexts`, a `PdfTextReflow.Wrap` overload with a first-line indent, `PdfExtractionFont.IsType3`, `PdfParagraphRefusalCode.NoText`, the `PdfParagraphCandidate` members `RightLimit` and `HyphenGuesses`, `PdfParagraphEditor.PlanFitted` and `WidthRatio`, `PdfParagraphPlan.HorizontalScale`, `PdfParagraphLine.Scale`, `PdfPageRasterInformation.ReadScanSizes`, `PdfRewriteRefusal`, `PdfVersion2Upgrade.Apply` with `allowSignatureInvalidation`, and the macro step setting `invalidateSignatures`.
+
+## [1.9.0] - 2026-10-29
+
+The 1.9.0 engine adds page-content extraction, complete engine-owned rendering, and APIs for editing, protection, review, and production workflows.
+
+### Core engine and document safety
+
+- Added bounded BGRA32 page and region rendering with crop and rotation geometry, anti-aliased paths and text, nested clipping, tiling and shading patterns, recursive forms, transparency groups, images, annotations, and form appearances, including reversed annotation bounds and distinct screen and print visibility flags. Measurement and redaction readers retain these flags. Supports JPEG, JPEG 2000, JBIG2, CCITT, run-length, Flate, and Brotli decoding, with caller-owned output and synchronized object loading for concurrent render sessions. Unencrypted pages in attachment-only encrypted documents can also render.
+- Added page extraction with words, text runs, visual lines, writing direction, glyph bounds, fonts, baselines, images, paths, shadings, and clipped bounds, including nested forms, inline images, vertical text, and ActualText replacements. Parsing limits and cancellation bound extraction work (#331).
+- Added content-level redaction that removes covered text, images, drawings, annotations, fields, and alternate text while preserving the rest of each page, including cropped or rotated pages, embedded forms, and invisible OCR text. Unsupported pages require approval for sanitized image replacement with searchable remaining text. Results use a single revision without document metadata and are verified by reading back redacted areas. Per-area colors, fitted overlay text, reason codes, and partial-image pixel redaction are supported; verification checks exact overlay text and covered pixels. Recovery reports identify repaired references without exporting sensitive dictionary keys.
+- Added sensitive-data searches with payment-card and bank-account checksum checks, review selections across text, images, comments, attachments, and page regions, verified comment and attachment removal, privacy-safe reports, isolated batch search and image-only rebuilding, and encoding-aware verification of active objects and document or page data (#341).
+- Redaction removes the XFA form packet of a hybrid form, whose datasets repeat every field value, and reports it in the plan; verification flags a packet that survives.
+- Redaction clears the value held on a field that lost one of its widgets, and removes a widget that the field tree places on a redacted page but the page does not list, instead of refusing the page.
+- Redaction keeps an image it retired from one page when another page still draws it through a tiling pattern, a Type 3 glyph, or an annotation appearance.
+- Annotation searches propose a hidden field with an empty rectangle through a one-point area that redaction removes, read reversed annotation rectangles, and skip a malformed annotation while listing its page instead of failing.
+- Added inspectable repair and lossless optimization plans with exact removal and compression previews, resource pruning, selective metadata, form, XFA, comment, attachment, thumbnail, bookmark, open-action, reachable JavaScript, and hidden-layer sanitization, measured results, and post-save removal verification. Reference repair reports retain original source sizes and object counts. Stream compression preserves uncompressed metadata after resource sharing; resource pruning retains page resources used by forms and inline images (#333).
+- Added consolidated signature inspection with explicit complete, incomplete, or invalid status; configurable trust, revocation, and offline network policy; certificate identity and fingerprints; permissions and later-revision analysis; PAdES validation evidence and DSS/VRI writing; and Baseline classification. Reports include signer name, signing time, reason, location, and contact (#336, #425).
+- Added RFC 3161 signature timestamps and document-timestamp integrity checks. Detached signatures can use an HTTP timestamp server or caller-supplied transport; tokens are verified before embedding. Signing preserves the source cross-reference format and supports visible appearances on existing widgets. Automatic signature-field naming avoids existing fields while retaining an unsigned default field (#381).
+- Added AES-128 and AES-256 certificate-recipient encryption and revision 7 AES-GCM password encryption. `PdfDocumentEncryptionWriter` fully rewrites existing documents with AES-256 passwords or certificate encryption, replaces source encryption, and preserves identifiers. Report-returning variants support explicit dangling-reference repairs. It refuses signed documents unless signature invalidation is allowed, and refuses a user password without an owner password.
+- Added bounded recovery for damaged catalogs, page trees, cross-references, trailer offsets, object streams, stream markers and lengths, content tokens, hex strings, name escapes, resources, geometry, images, fonts, and encrypted files. Compatibility decoding accepts omitted RunLength/LZW end markers, discards a lone final ASCII85 digit, and binds unambiguous predictor parameters in simple filter pipelines. Repaired catalog, page-tree links and cross-reference chains survive incremental saves, including compressed and encrypted objects. Duplicate-page repairs preserve separate annotations and tag ownership, shared form values and deterministic destinations; ambiguous ownership is refused. Opt-in full rewrites normalize missing, free and stale references with location records, preserving permissions and signature consent. Rendering and rich reading keep readable prefixes before undecodable streams or recovery limits, with diagnostics; rewrite and redaction reject exhausted malformed-token recovery budgets. Strict parsing remains the default (#406).
+- Corrected Unicode 3.2 password mappings and added authenticated recovery for legacy unnormalized password hashes. Compatibility recovery also handles malformed encryption dictionaries, omitted or byte-form AES-256-CBC key lengths, and empty AES-256-CBC streams. Empty or IV-only AES-CBC strings recover with a diagnostic; damaged ciphertext remains rejected.
+- Added source-preserving partial rasterization with region validation, affected-content previews, exact raster sizing, and atomic zone replacement. Tagged PDFs support explicit temporary artifact overlays while retaining structure and ordinary editing guards; saved described markup can extend existing structure trees (#356, #369).
+
+### Rendering quality and performance
+
+- Corrected process and named-spot overprinting across paths, text, shadings, images, masks, profiles, and clipped edges, preserving underlying inks and antialiased coverage. DeviceN gradients and reduced indexed images retain the correct inks, and coincident CMYK fills no longer leave stray edges.
+- Honored CMYK output intents, default color spaces, rendering intents, supported black-point compensation, and graphics-state transfer functions. Preserved native ink channels across matching profiles and transparency groups, reduced RGB-to-CMYK color shifts, and retained unprofiled CMYK shadow detail. Invalid unfiltered ICC headers are rejected before decoding, profile fallbacks are reported, and repeated equivalent profiles keep their identity without merging distinct intents.
+- Corrected nested non-isolated and knockout groups, outer opacity and blend modes, alpha-as-shape, partial coverage, and soft masks. Group surfaces stay within their destination bounds, and partially transparent backdrops and overlapping mesh elements no longer accumulate opacity twice.
+- Restored patterned text and stencil painting; corrected tiling, stroke, and shading-pattern opacity, backgrounds, blending, and soft masks. Fixed DeviceN tint transforms, radial and function shading geometry, and Color Dodge and Color Burn endpoints, including declared Adobe extension behavior.
+- Preserved fine image detail through reduction, cropping, fractional or flipped placement, transparency, and stencil masks; honored requested grayscale and RGB enlargement smoothing. Corrected Indexed Decode arrays, image opacity and mask precedence, luminosity masks, and clipped JBIG2 regions and refinement decoding. Compatibility mode retains complete predictor, JPEG, and fax rows before truncated data, filling missing JPEG rows with gray and fax rows with white. Progressive JPEGs can retain decoded scans without an end marker. Nonstandard grayscale soft masks recover or leave the unmasked base image with a diagnostic. CCITT accepts zero row counts when image height is available. Unknown filters and unsupported raw image or mask layouts are skipped with diagnostics.
+- Expanded font decoding and fallback across standard, embedded, bundled, host-resolved, symbolic, composite, and predefined CJK fonts, including portable Symbol and ZapfDingbats outlines. Corrected font metrics, missing-glyph fallback, Identity mappings, Type 1 and CFF outlines, Unicode maps, and malformed TrueType tables and collections. Missing resources and malformed font dictionaries recover in compatibility mode, and descriptor names survive an omitted top-level font name (#431).
+- Restored missing content on large pages with bounded parsing memory, clipped oversized crops to physical page bounds without changing declared metadata, and corrected transformed strokes, zero-length dash caps, tiny dashes, and fractional text placement. Deeply nested page content stops safely when stack space runs low. Compatibility rendering ignores malformed line styles, transforms and text-state operators with diagnostics, and falls back to solid strokes for excessive dash patterns. Appended overlays are isolated from inherited graphics transforms, and valid recursive form-resource graphs can be imported during page merges (#421).
+- Improved annotation and form rendering with regenerated text and missing appearances, border-aware layout, legacy borders, and combo-box arrows. Compatibility rendering skips invalid annotation geometry and keeps the remaining page. Hidden appearances stay hidden; static layer View rules respect explicit visibility edits and alternate configurations.
+- Reduced rendering memory through bounded image rows, group and soft-mask tiles, compact or packed masks, reusable surfaces and scratch buffers, shared profiles, and demand-loaded character maps. Invisible images and masks are skipped, reduced renders avoid retaining full-resolution soft masks, and sibling sessions reuse parsed forms, glyphs, and color data.
+- Accelerated high-resolution fills, clipping, image painting, soft masks, transparency compositing, spot inks, color conversion, and gradients through reusable samples, bounded caches, and vectorized paths. `PdfRenderOptions.MaximumParallelism` enables bounded parallel work with identical output; the default remains single-threaded.
+- Sped up JPEG, JPEG 2000, JBIG2, TIFF predictor, and monochrome-image decoding and reduction while reducing intermediate copies. JPEG transform changes can move a small share of samples by a few levels; other exact-path optimizations preserve decoded values.
+- Reduced font parsing and text-decoding allocations, reused extraction fonts across pages and host font programs across resources, and cached glyph geometry and masks for faster text rendering. Embedded fonts use standard identity encoding where possible for searchable OCR compatibility.
+- Reduced parsing allocations and repeated calculator-function work. Full rewrites and object-stream resolution use less allocation and processing time with unchanged output bytes; damaged cross-reference recovery screens candidates before parsing and caches repeated missing-object lookups.
+- `PdfRenderOptions.IncludeSignedSignatureFields` and `IncludePushButtonFields` paint signed signature fields and push buttons while other form fields stay out of the raster, for viewers that draw fields as live controls.
+
+### Editing, review, and production
+
+- Added content instruction editing, safe resource pruning and structural comparisons, including text, path, XObject and shading changes, cropping and clipping. Text rewriting supports Unicode embedding, styling, substitution and recoloring while preserving following positions and isolating form edits. Paragraph plans add wrapping, alignment, line spacing, overflow checks and previews tied to the source document. Unsupported text is reported (#332).
+- Added engine-rendered OCR with preprocessing, layout analysis, mixed-script recognition, model training and validation, reading order, confidence calibration, and searchable PDF or text output. Supports rotated and skewed pages, forms, wide glyphs, and large models within renderer and memory limits. Provider support includes deterministic local selection, installed-language capabilities, raw-pixel and ONNX adapters, described CTC models, bounded threading, cancellation, and a desktop Tesseract fallback. Searchable text layers support saved and selected-page review, confidence-based acceptance, page-preserving text and accuracy exports, provider validation, macros, and isolated page batches (#345).
+- Added reusable preflight profiles for structure, metadata, language, tagging, forms, links, page-box containment, ICC profiles, images, fonts, transparency, color and ink limits, layers, declared PDF/A or PDF/UA, and PDF/X boundaries. Reports identify source objects and incomplete validation; corrections to language, metadata, boxes, and missing output intents can be previewed (#334).
+- Added accessibility findings with precise annotation and field identities, reading-order review, structure reordering, review-required tagging proposals and exports. Previewed language, table-header and description repairs verify saved results and reject unsupported targets (#335).
+- Added safe FDF, XFDF, and XFA inspection, styled and accessible editable or flattened form interchange, review-annotation interchange, import previews, source-PDF selection, and signed or incremental-difference detection. XFA supports static and repeated dynamic field conversion, packet-array and combined-XDP editing, dataset-backed calculations and validation, formatting, images, barcodes, and flow planning. Source resolution is local and explicit; script inspection does not execute scripts, and ambiguous repeated template paths are rejected (#329, #330).
+- Added reviewed field detection and proposals, reusable text-field presets, field naming and export mapping, values and choice behavior, styles, visibility, layout, tab and calculation order, radio groups, safe actions, duplication, and vector flattening. Field proposals require explicit acceptance or rejection, respect nonzero page-box origins, and skip existing widgets. Import, checkbox editing, and flattening handle omitted unchecked appearances. Flattening generates missing text appearances, preserves shared appearance visibility, keeps hidden fields hidden, and retains print-only appearances as annotations (#340, #342).
+- Added structured exports with page selection, reviewed OCR, font substitution, links, batches and loss reports. Word and PowerPoint include editable text and ruled tables, embedded pictures and optional page-image output, with improved spacing and placement. Ruled tables support reviewed corrections and text-safe XLSX or CSV output (#346).
+- Added threaded comment inspection, accurate bounds, editing, removal, and readable or JSON review reports for notes, highlights, drawings, replies, and other annotations (#288).
+- Added document and page attachment inspection, portfolio metadata and editable folder hierarchies, shared-target preservation, payload comparison, sanitized removal, macros, safety and integrity checks, encrypted-content checks, and preflighted collision-safe extraction (#347).
+- Added layer inspection, comparison, creation, duplication, merging, safe unused-layer removal, page, instruction, and annotation assignments, membership-aware flattening, and editing of names, locks, visibility, configurations, and nested display order (#350).
+- Added bookmark, link, named-destination, and page-label inspection and editing, unsafe-action and broken-target auditing, bulk outline organization, reviewed bookmark generation, JSON exchange, styled clickable tables of contents, and macro-driven labels and link cleanup (#351).
+- Added typed macro saving and editing, built-in archival, sharing, scanning, and privacy workflows, previews without document data, prompt and prior-step values, and centralized dispatch with explicit host-operation boundaries. Execution supports overwrite planning, source preservation, cancellation, contextual resume, step-specific failures, and readable or data-safe batch reports (#343).
+- Added CSV, JSON, FDF, XFDF, and selected-sheet XLSX data merge with reusable mappings, defaults, conditional records and fields, formatting, and fixed images. Previewed values and text placeholders are validated before collision-safe editable or flattened form generation, combined output, and cancellable batches with separate generated, skipped, and failed results (#352).
+- Added calibrated distance, perimeter, area, and angle measurements with editable annotations, leader lines, saved profiles, scoped assignments, snapping, source-aware JSON or CSV reports, and measurement preflight (#348).
+- Measurement CSV reports keep the geometry column numeric and accept document names with an unpaired surrogate.
+- Added deterministic N-up, poster, step-and-repeat, cut-stack, manual-sequence, and bounded booklet planning with reusable presets, previews, macros, page-box selection, duplex binding, creep, blank slots, production marks, and vector PDF output (#349).
+- Added styled headers and footers with metadata or custom tokens, visible number formats, crop-relative collision checks, saved editing, and macro-driven page and continuous Bates numbering with collision-safe output names (#344).
+- Added print-production reports with complete page boxes, process and spot-ink inspection, page-range preview plans, validated output-intent ICC details, and readable or data-safe JSON output (#264).
+- Added rotation-aware division of scanned spreads across selected pages, smaller lossless raster pages through per-image compression selection, and strict full-page JPEG passthrough detection (#366, #382).
+- Added typed reading of saved opening pages, zoom and fit modes, layouts, panels, viewer chrome preferences, and common paper sizes (#338).
+
+### Integration and packaging
+
+- Added build-time AOT and trimming compatibility enforcement, an optional JPEG decoder hook, and the vendored JPEG 2000 decoder in the engine NuGet package.
+- Added localized round-trip failures with stable codes and numeric details in all 15 supported languages (#227).
+- Added integration guides for reading, rendering, fonts, authoring, editing, OCR, forms, review, accessibility, exports, macros, production workflows, redaction, encryption, and signature inspection.
 
 ## [1.8.91] - 2026-10-14
 

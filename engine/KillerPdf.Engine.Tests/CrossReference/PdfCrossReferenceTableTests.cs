@@ -9,6 +9,69 @@ namespace KillerPdf.Engine.Tests.CrossReference;
 public sealed class PdfCrossReferenceTableTests
 {
     [Fact]
+    public void Read_CompatibilityRecoveryRebuildsAnEmptyMalformedTable()
+    {
+        var source = new StringBuilder("%PDF-1.7\n");
+        int objectOffset = source.Length;
+        source.Append("1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        source.Append("xref\n0 \ntrailer\n<< /Size 0 /Root 1 0 R >>\n");
+        source.Append("startxref\n0\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Throws<PdfSyntaxException>(() => PdfCrossReferenceTable.Read(bytes));
+
+        PdfCrossReferenceTable recovered = PdfCrossReferenceTable.Read(
+            bytes, compatibilityRecovery: true);
+
+        Assert.Equal(PdfCrossReferenceEntryType.InUse, recovered[1].Type);
+        Assert.Equal(objectOffset, recovered[1].Field1);
+        Assert.IsType<PdfIndirectReference>(recovered.MergedTrailer[Name("Root")]);
+    }
+
+    [Fact]
+    public void Read_CompatibilityRecoveryFindsFinalTableWhenStartxrefIsMisspelled()
+    {
+        var source = new StringBuilder("%PDF-1.7\n");
+        int objectOffset = source.Length;
+        source.Append("1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\ntrailer\n<< /Size 0 /Root 1 0 R >>\n");
+        source.Append("startref\n0\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Throws<PdfSyntaxException>(() => PdfCrossReferenceTable.Read(bytes));
+
+        PdfCrossReferenceTable recovered = PdfCrossReferenceTable.Read(
+            bytes, compatibilityRecovery: true);
+
+        Assert.Equal(xrefOffset, recovered.StartXref.Offset);
+        Assert.Equal(objectOffset, recovered[1].Field1);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Read_CompatibilityRecoveryRebuildsWhenStartxrefPointsToZero(
+        bool includeXrefMarker)
+    {
+        var source = new StringBuilder("%PDF-1.7\n");
+        int objectOffset = source.Length;
+        source.Append("1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        if (includeXrefMarker) source.Append("xref\n");
+        source.Append("trailer\n<< /Size 0 /Root 1 0 R >>\n");
+        source.Append("startxref\n0\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Throws<PdfSyntaxException>(() => PdfCrossReferenceTable.Read(bytes));
+
+        PdfCrossReferenceTable recovered = PdfCrossReferenceTable.Read(
+            bytes, compatibilityRecovery: true);
+
+        Assert.Equal(objectOffset, recovered[1].Field1);
+        Assert.IsType<PdfIndirectReference>(recovered.MergedTrailer[Name("Root")]);
+    }
+
+    [Fact]
     public void Read_MergesIncrementalRevisionsNewestFirstAndInheritsTrailerValues()
     {
         var source = new StringBuilder("%PDF-2.0\n");
@@ -71,6 +134,78 @@ public sealed class PdfCrossReferenceTableTests
 
         Assert.Contains("/Prev must point to an earlier", error.Message,
             StringComparison.Ordinal);
+        Assert.Equal(2, PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true)
+            .Sections.Count);
+    }
+
+    [Fact]
+    public void Read_CompatibilityRecoveryStopsAtPreviousOffsetPastEndOfFile()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 1\n0000000000 65535 f\n");
+        source.Append("trailer\n<< /Size 1 /Prev 999999 >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceTable.Read(Encoding.ASCII.GetBytes(source.ToString())));
+        Assert.Single(PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true)
+            .Sections);
+    }
+
+    [Fact]
+    public void Read_CompatibilityRecoveryFindsFinalXrefBeforePastEndStartOffset()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 1\n0000000000 65535 f\n");
+        source.Append("trailer\n<< /Size 1 >>\n");
+        source.Append("startxref\n999999\n%%EOF\n");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceTable.Read(Encoding.ASCII.GetBytes(source.ToString())));
+        PdfCrossReferenceTable recovered = PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true);
+
+        Assert.Single(recovered.Sections);
+        Assert.Equal(xrefOffset, recovered.Sections[0].Offset);
+    }
+
+    [Fact]
+    public void Read_CompatibilityRecoveryTreatsZeroPreviousOffsetAsNoPreviousRevision()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 1\n0000000000 65535 f\n");
+        source.Append("trailer\n<< /Size 1 /Prev 0 >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceTable.Read(Encoding.ASCII.GetBytes(source.ToString())));
+        Assert.Single(PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true)
+            .Sections);
+    }
+
+    [Fact]
+    public void Read_CompatibilityRecoveryUsesPreviousReferenceObjectNumberAsOffset()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int olderOffset = source.Length;
+        source.Append("xref\n0 1\n0000000000 65535 f\n");
+        source.Append("trailer\n<< /Size 1 >>\n");
+        int latestOffset = source.Length;
+        source.Append("xref\n0 1\n0000000000 65535 f\n");
+        source.Append($"trailer\n<< /Size 1 /Prev {olderOffset} 0 R >>\n");
+        source.Append($"startxref\n{latestOffset}\n%%EOF\n");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceTable.Read(Encoding.ASCII.GetBytes(source.ToString())));
+        Assert.Equal(2, PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true)
+            .Sections.Count);
     }
 
     [Theory]
@@ -443,6 +578,9 @@ public sealed class PdfCrossReferenceTableTests
 
         Assert.Contains("/XRefStm must point to an earlier", error.Message,
             StringComparison.Ordinal);
+        Assert.Single(PdfCrossReferenceTable.Read(
+            Encoding.Latin1.GetBytes(source.ToString()), compatibilityRecovery: true)
+            .Sections);
     }
 
     [Fact]
@@ -561,6 +699,8 @@ public sealed class PdfCrossReferenceTableTests
 
         Assert.Contains("/Size cannot decrease", error.Message,
             StringComparison.Ordinal);
+        Assert.NotEmpty(PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true));
     }
 
     [Fact]
@@ -587,6 +727,8 @@ public sealed class PdfCrossReferenceTableTests
 
         Assert.Contains("generation cannot decrease", error.Message,
             StringComparison.Ordinal);
+        Assert.Equal(4, PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true)[1].Field2);
     }
 
     [Fact]
@@ -625,6 +767,8 @@ public sealed class PdfCrossReferenceTableTests
 
         Assert.Contains("/ID must be an array of two strings", error.Message,
             StringComparison.Ordinal);
+        Assert.NotEmpty(PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true));
     }
 
     [Fact]
@@ -650,6 +794,8 @@ public sealed class PdfCrossReferenceTableTests
 
         Assert.Contains("cannot be introduced", error.Message,
             StringComparison.Ordinal);
+        Assert.NotEmpty(PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true));
     }
 
     [Fact]
@@ -676,6 +822,8 @@ public sealed class PdfCrossReferenceTableTests
 
         Assert.Contains("invalid generation transition", error.Message,
             StringComparison.Ordinal);
+        Assert.Equal(1, PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true)[1].Field2);
     }
 
     [Fact]
@@ -692,6 +840,9 @@ public sealed class PdfCrossReferenceTableTests
 
         Assert.Contains("hybrid cross-reference chain reuses an offset",
             error.Message, StringComparison.Ordinal);
+        Assert.Single(PdfCrossReferenceTable.Read(
+            Encoding.ASCII.GetBytes(source.ToString()), compatibilityRecovery: true)
+            .Sections);
     }
 
     [Fact]
@@ -729,6 +880,28 @@ public sealed class PdfCrossReferenceTableTests
 
         Assert.Throws<PdfSyntaxException>(() =>
             PdfCrossReferenceTable.Read(Encoding.ASCII.GetBytes(source)));
+    }
+
+    [Fact]
+    public void Read_RecoveryFindsNearbyClassicCrossReferenceTable()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int objectOffset = source.Length;
+        source.Append("1 0 obj\ntrue\nendobj\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 2\n");
+        source.Append("0000000000 65535 f\n");
+        source.Append($"{objectOffset:0000000000} 00000 n\n");
+        source.Append("trailer\n<< /Size 2 >>\n");
+        source.Append($"startxref\n{xrefOffset - 7}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Throws<PdfSyntaxException>(() => PdfCrossReferenceTable.Read(bytes));
+        PdfCrossReferenceTable recovered = PdfCrossReferenceTable.Read(
+            bytes, compatibilityRecovery: true);
+
+        Assert.Equal(objectOffset, recovered[1].Field1);
+        Assert.Equal(xrefOffset, Assert.Single(recovered.Sections).Offset);
     }
 
     [Fact]

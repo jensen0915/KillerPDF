@@ -28,11 +28,22 @@ public sealed class PdfDocumentWriteOptions
     /// <summary>Removes password encryption from an authenticated source during the full rewrite.</summary>
     public bool RemoveEncryption { get; init; }
 
+    /// <summary>Allows a user-password rewrite the permissions would otherwise refuse, to produce a
+    /// copy for on-screen reading. The caller must keep that copy read-only.</summary>
+    public bool ForRestrictedViewing { get; init; }
+
     /// <summary>
     /// Permits a full rewrite of a document containing signed signature fields. Full rewrites
     /// necessarily invalidate their byte ranges, so this must be selected explicitly.
     /// </summary>
     public bool AllowSignatureInvalidation { get; init; }
+
+    /// <summary>Normalizes source-null indirect references and records the replacements.</summary>
+    public bool ReplaceDanglingReferences { get; init; }
+
+    /// <summary>With <see cref="ReplaceDanglingReferences"/>, also leaves out a dictionary entry that names an object
+    /// whose value is null, which is how recovery reads an object it cannot parse.</summary>
+    public bool OmitNullEntries { get; init; }
 
     /// <summary>Null preserves the source header version. Rewrites may upgrade but not downgrade.</summary>
     public PdfVersion? TargetVersion { get; init; }
@@ -54,4 +65,10 @@ public sealed class PdfDocumentWriteOptions
 
     /// <summary>Omits active objects that are unreachable from the output trailer.</summary>
     public bool PruneUnreachableObjects { get; init; }
+
+    /// <summary>Flate-compresses unfiltered embedded streams when doing so reduces their size.</summary>
+    public bool CompressUnfilteredStreams { get; init; }
+
+    /// <summary>Shares equivalent indirect resources referenced by separate page dictionaries.</summary>
+    public bool DeduplicatePageResources { get; init; }
 }

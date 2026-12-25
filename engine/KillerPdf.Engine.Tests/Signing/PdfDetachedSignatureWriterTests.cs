@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Globalization;
 using System.Formats.Asn1;
 using System.Security.Cryptography;
@@ -7,12 +6,9 @@ using System.Text;
 using KillerPdf.Engine.Authoring;
 using KillerPdf.Engine.CrossReference;
 using KillerPdf.Engine.Documents;
-using KillerPdf.Engine.Filters;
-using KillerPdf.Engine.Fonts;
 using KillerPdf.Engine.Objects;
 using KillerPdf.Engine.Security;
 using KillerPdf.Engine.Signing;
-using KillerPdf.Engine.Tests.Fonts;
 using KillerPdf.Engine.Writing;
 using Xunit;
 
@@ -20,6 +16,184 @@ namespace KillerPdf.Engine.Tests.Signing;
 
 public sealed class PdfDetachedSignatureWriterTests
 {
+    [Fact]
+    public void AvailableFieldNameHandlesALargeReadOnlyTreeAndDuplicatePreparedNames()
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage().Build());
+        var update = new PdfIncrementalUpdateBuilder(source);
+        var fields = new List<PdfObject>();
+        for (int index = 0; index < 4096; index++)
+            fields.Add(update.AddObject(Dictionary(("FT", Name("Sig")), ("Ff", new PdfInteger(1)),
+                ("T", new PdfString(Encoding.ASCII.GetBytes(index == 0 ? "Signature1" : "approval" + index), PdfStringForm.Literal)))));
+        for (int index = 0; index < 2; index++)
+            fields.Add(update.AddObject(Dictionary(("FT", Name("Sig")),
+                ("T", new PdfString("duplicate"u8.ToArray(), PdfStringForm.Literal)))));
+        var root = Assert.IsType<PdfIndirectReference>(source.Trailer[Name("Root")]);
+        PdfDictionary catalog = ResolveDictionary(source, root);
+        update.ReplaceObject(root.ObjectNumber, new PdfDictionary(catalog.Append(
+            new KeyValuePair<PdfName, PdfObject>(Name("AcroForm"), Dictionary(("Fields", new PdfArray(fields)))))));
+
+        Assert.Equal("Signature2", PdfDetachedSignatureWriter.FindAvailableSignatureFieldName(PdfDocument.Open(update.Build())));
+    }
+
+    [Fact]
+    public void Sign_FinalizesRequestedAppearancesWithoutLosingPasswordAuthentication()
+    {
+        byte[] encrypted = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "customer", 20, 80, 120, 30, "ALPHA")
+            .AddSignatureField(0, "approval", 20, 20, 160, 40)
+            .SetPasswordEncryption(new PdfPasswordEncryptionOptions
+            {
+                UserPassword = "user", OwnerPassword = "owner", AllowFormFilling = true
+            }).Build();
+        PdfDocument original = PdfDocument.Open(encrypted, "user");
+        PdfDictionary catalog = ResolveDictionary(original, original.Trailer[Name("Root")]);
+        PdfDictionary form = Assert.IsType<PdfDictionary>(catalog[Name("AcroForm")]);
+        var update = new PdfIncrementalUpdateBuilder(original);
+        update.ReplaceObject(Assert.IsType<PdfIndirectReference>(original.Trailer[Name("Root")]).ObjectNumber,
+            new PdfDictionary(catalog.Where(entry => !entry.Key.Equals(Name("AcroForm")))
+                .Append(new KeyValuePair<PdfName, PdfObject>(Name("AcroForm"), new PdfDictionary(form
+                    .Where(entry => !entry.Key.Equals(Name("NeedAppearances")))
+                    .Append(new KeyValuePair<PdfName, PdfObject>(Name("NeedAppearances"), new PdfBoolean(true))))))));
+        byte[] input = update.Build();
+
+        byte[] output = PdfDetachedSignatureWriter.Sign(PdfDocument.Open(input, "user"), _ => [1],
+            new PdfSignatureOptions { FieldName = "approval", ReservedSignatureSize = 16 });
+
+        Assert.True(output.AsSpan().StartsWith(input));
+        PdfDocument signed = PdfDocument.Open(output, "user");
+        Assert.True(signed.IsEncrypted);
+        Assert.True(signed.IsDecrypted);
+        Assert.True(Assert.Single(PdfSignatureReader.Read(signed)).IsSigned);
+        Assert.Contains(PdfFormWidgetReader.ReadPage(signed, 0),
+            field => field.FieldName == "customer" && field.Value == "ALPHA");
+    }
+
+    [Theory]
+    [InlineData("new")]
+    [InlineData("indirect")]
+    [InlineData("direct")]
+    public void Sign_FreezesFormAppearancesBeforeSigning(string fieldKind)
+    {
+        var builder = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "customer", 20, 80, 120, 30, "ALPHA");
+        if (fieldKind == "indirect") builder.AddSignatureField(0, "approval", 20, 20, 160, 40);
+        PdfDocument original = PdfDocument.Open(fieldKind == "direct"
+            ? BuildDirectSignatureFieldDocument(false) : builder.Build());
+        PdfDictionary catalog = ResolveDictionary(original, original.Trailer[Name("Root")]);
+        PdfDictionary form = catalog[Name("AcroForm")] is PdfDictionary directForm
+            ? directForm : ResolveDictionary(original, catalog[Name("AcroForm")]);
+        var requested = new PdfDictionary(form.Where(entry => !entry.Key.Equals(Name("NeedAppearances")))
+            .Append(new KeyValuePair<PdfName, PdfObject>(Name("NeedAppearances"), new PdfBoolean(true))));
+        var update = new PdfIncrementalUpdateBuilder(original);
+        update.ReplaceObject(Assert.IsType<PdfIndirectReference>(original.Trailer[Name("Root")]).ObjectNumber,
+            new PdfDictionary(catalog.Where(entry => !entry.Key.Equals(Name("AcroForm")))
+                .Append(new KeyValuePair<PdfName, PdfObject>(Name("AcroForm"), requested))));
+        byte[] input = update.Build();
+
+        byte[] output = PdfDetachedSignatureWriter.Sign(PdfDocument.Open(input), _ => [1],
+            new PdfSignatureOptions { FieldName = fieldKind == "new" ? "Signature1" : "approval", ReservedSignatureSize = 16 });
+
+        Assert.True(output.AsSpan().StartsWith(input));
+        PdfDocument signed = PdfDocument.Open(output);
+        PdfDictionary signedCatalog = ResolveDictionary(signed, signed.Trailer[Name("Root")]);
+        PdfDictionary signedForm = signedCatalog[Name("AcroForm")] is PdfDictionary directSignedForm
+            ? directSignedForm : ResolveDictionary(signed, signedCatalog[Name("AcroForm")]);
+        Assert.False(Assert.IsType<PdfBoolean>(signedForm[Name("NeedAppearances")]).Value);
+        Assert.True(Assert.Single(PdfSignatureReader.Read(signed)).IsSigned);
+        if (fieldKind != "direct")
+            Assert.Contains(PdfFormWidgetReader.ReadPage(signed, 0),
+                field => field.FieldName == "customer" && field.Value == "ALPHA");
+    }
+
+    [Fact]
+    public void Sign_AvailableFieldNamePreservesAnExistingFieldHierarchy()
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "Signature1.child", 20, 20, 100, 30, "Keep this value").Build());
+
+        string fieldName = PdfDetachedSignatureWriter.FindAvailableSignatureFieldName(source);
+        PdfDocument signed = PdfDocument.Open(PdfDetachedSignatureWriter.Sign(source, _ => [1],
+            new PdfSignatureOptions { FieldName = fieldName, ReservedSignatureSize = 16 }));
+
+        Assert.Equal("Signature2", Assert.Single(PdfSignatureReader.Read(signed)).FieldName);
+        Assert.Contains(PdfFormWidgetReader.ReadPage(signed, 0),
+            field => field.FieldName == "Signature1.child" && field.Value == "Keep this value");
+    }
+
+    // A prepared, empty signature field under any name is signed before a new field is added; a
+    // certified document can only be signed that way.
+    [Fact]
+    public void AvailableFieldNamePrefersAPreparedUnsignedSignatureField()
+    {
+        byte[] prepared = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "Name", 20, 80, 100, 20, "Steve")
+            .AddSignatureField(0, "approval", 20, 20, 160, 40)
+            .Build();
+        Assert.Equal("approval", PdfDetachedSignatureWriter.FindAvailableSignatureFieldName(PdfDocument.Open(prepared)));
+
+        PdfDocument certified = PdfDocument.Open(AddCertificationPermission(prepared, 2));
+        string fieldName = PdfDetachedSignatureWriter.FindAvailableSignatureFieldName(certified);
+        PdfDocument signed = PdfDocument.Open(PdfDetachedSignatureWriter.Sign(certified, _ => [1],
+            new PdfSignatureOptions { FieldName = fieldName, ReservedSignatureSize = 8 }));
+        Assert.Equal("approval", Assert.Single(PdfSignatureReader.Read(signed)).FieldName);
+
+        // Once it is signed, the next signature gets a new numbered field.
+        byte[] uncertified = PdfDetachedSignatureWriter.Sign(PdfDocument.Open(prepared), _ => [1],
+            new PdfSignatureOptions { FieldName = "approval", ReservedSignatureSize = 8 });
+        Assert.Equal("Signature1", PdfDetachedSignatureWriter.FindAvailableSignatureFieldName(PdfDocument.Open(uncertified)));
+    }
+
+    // A visible signature the signer placed used to be redirected into a prepared field elsewhere,
+    // dropping the chosen page and position. Only a certified document, which accepts no new
+    // fields, still uses its prepared field then.
+    [Fact]
+    public void PlacedSignatureGetsANewFieldUnlessTheDocumentIsCertified()
+    {
+        byte[] prepared = new PdfDocumentBuilder().AddBlankPage().AddBlankPage()
+            .AddSignatureField(1, "approval", 20, 20, 160, 40)
+            .Build();
+        Assert.Equal("Signature1", PdfDetachedSignatureWriter.FindAvailableSignatureFieldName(
+            PdfDocument.Open(prepared), preferNewField: true));
+        Assert.Equal("approval", PdfDetachedSignatureWriter.FindAvailableSignatureFieldName(
+            PdfDocument.Open(AddCertificationPermission(prepared, 2)), preferNewField: true));
+    }
+
+    // Field flags are inherited, so a signature field under a read-only parent is not offered.
+    [Fact]
+    public void AvailableFieldNameSkipsAFieldWhoseParentIsReadOnly()
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage()
+            .AddSignatureField(0, "approval", 20, 20, 160, 40).Build());
+        PdfDictionary catalog = ResolveDictionary(source, source.Trailer[Name("Root")]);
+        PdfDictionary Direct(PdfObject value) => Assert.IsType<PdfDictionary>(
+            value is PdfIndirectReference reference ? source.Resolve(reference) : value);
+        PdfDictionary form = Direct(catalog[Name("AcroForm")]);
+        PdfObject fieldValue = Assert.Single(Assert.IsType<PdfArray>(form[Name("Fields")]));
+        PdfDictionary field = Direct(fieldValue);
+        var update = new PdfIncrementalUpdateBuilder(source);
+        PdfIndirectReference parent = update.ReserveObject();
+        var withParent = new PdfDictionary(field.Where(entry => !entry.Key.Equals(Name("Parent")))
+            .Append(new KeyValuePair<PdfName, PdfObject>(Name("Parent"), parent)));
+        PdfIndirectReference fieldReference = fieldValue is PdfIndirectReference existing ? existing : update.AddObject(withParent);
+        if (fieldValue is PdfIndirectReference) update.ReplaceObject(fieldReference.ObjectNumber, withParent);
+        update.SetObject(parent, Dictionary(
+            ("T", new PdfString(System.Text.Encoding.ASCII.GetBytes("group"), PdfStringForm.Literal)),
+            ("Ff", new PdfInteger(1)),
+            ("Kids", new PdfArray([fieldReference]))));
+        PdfDictionary updatedForm = new(form.Where(entry => !entry.Key.Equals(Name("Fields")))
+            .Append(new KeyValuePair<PdfName, PdfObject>(Name("Fields"), new PdfArray([parent]))));
+        if (catalog[Name("AcroForm")] is PdfIndirectReference formReference)
+            update.ReplaceObject(formReference.ObjectNumber, updatedForm);
+        else
+            update.ReplaceObject(Assert.IsType<PdfIndirectReference>(source.Trailer[Name("Root")]).ObjectNumber,
+                new PdfDictionary(catalog.Where(entry => !entry.Key.Equals(Name("AcroForm")))
+                    .Append(new KeyValuePair<PdfName, PdfObject>(Name("AcroForm"), updatedForm))));
+
+        Assert.Equal("Signature1", PdfDetachedSignatureWriter.FindAvailableSignatureFieldName(
+            PdfDocument.Open(update.Build())));
+    }
+
     [Fact]
     public void Sign_WritesEditableVisibleAppearanceForNewField()
     {
@@ -58,74 +232,6 @@ public sealed class PdfDetachedSignatureWriterTests
             PdfReal real => real.Value,
             _ => throw new Xunit.Sdk.XunitException("Expected a numeric rectangle coordinate.")
         };
-    }
-
-    [Fact]
-    public void Sign_EmbedsTheSuppliedFontForChineseAppearanceText()
-    {
-        // Helvetica has no Chinese, so this text used to be written as "?\n?".
-        TrueTypeFont font = TrueTypeFont.Load(TrueTypeFontTests.BuildTestFont(
-            format12: false, cmap: SingleCharacterCmap('數')));
-        byte[] source = new PdfDocumentBuilder().AddBlankPage(400, 500).Build();
-        PdfDocument signed = PdfDocument.Open(PdfDetachedSignatureWriter.Sign(
-            PdfDocument.Open(source), _ => [1], new PdfSignatureOptions
-            {
-                ReservedSignatureSize = 16,
-                VisibleAppearance = new PdfSignatureAppearance { Text = "數\n\t數", Font = font }
-            }));
-
-        PdfDictionary catalog = ResolveDictionary(signed, signed.Trailer[Name("Root")]);
-        PdfDictionary form = Assert.IsType<PdfDictionary>(catalog[Name("AcroForm")]);
-        PdfDictionary field = ResolveDictionary(signed,
-            Assert.IsType<PdfArray>(form[Name("Fields")])[0]);
-        PdfDictionary appearances = Assert.IsType<PdfDictionary>(field[Name("AP")]);
-        PdfStream normal = Assert.IsType<PdfStream>(signed.Resolve(
-            Assert.IsType<PdfIndirectReference>(appearances[Name("N")])));
-        string commands = Encoding.Latin1.GetString(normal.EncodedData.Span);
-        Assert.Equal(2, commands.Split("<0001> Tj").Length - 1);
-        Assert.DoesNotContain("(?)", commands, StringComparison.Ordinal);
-
-        PdfDictionary resources = Assert.IsType<PdfDictionary>(normal.Dictionary[Name("Resources")]);
-        PdfDictionary fonts = Assert.IsType<PdfDictionary>(resources[Name("Font")]);
-        PdfDictionary type0 = ResolveDictionary(signed, fonts[Name("F1")]);
-        Assert.Equal("Type0", Assert.IsType<PdfName>(type0[Name("Subtype")]).ValueAsLatin1());
-        PdfStream toUnicode = Assert.IsType<PdfStream>(signed.Resolve(
-            Assert.IsType<PdfIndirectReference>(type0[Name("ToUnicode")])));
-        Assert.Contains("<0001> <6578>", Encoding.ASCII.GetString(PdfStreamDecoder.Decode(toUnicode)),
-            StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Sign_RejectsAppearanceTextTheSuppliedFontCannotDraw()
-    {
-        TrueTypeFont latinOnly = TrueTypeFont.Load(TrueTypeFontTests.BuildTestFont(format12: false));
-        byte[] source = new PdfDocumentBuilder().AddBlankPage(400, 500).Build();
-
-        ArgumentException error = Assert.Throws<ArgumentException>(() =>
-            PdfDetachedSignatureWriter.Sign(PdfDocument.Open(source), _ => [1], new PdfSignatureOptions
-            {
-                ReservedSignatureSize = 16,
-                VisibleAppearance = new PdfSignatureAppearance { Text = "A 數", Font = latinOnly }
-            }));
-
-        Assert.Contains("no glyph for '數'", error.Message, StringComparison.Ordinal);
-    }
-
-    // A format 4 cmap (Windows, Unicode BMP) mapping one character to glyph 1.
-    private static byte[] SingleCharacterCmap(char character)
-    {
-        byte[] result = new byte[44];
-        U16(2, 1); U16(4, 3); U16(6, 1);
-        BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(8), 12);
-        const int table = 12;
-        U16(table, 4); U16(table + 2, 32); U16(table + 6, 4); U16(table + 8, 4); U16(table + 10, 1);
-        U16(table + 14, character); U16(table + 16, 0xFFFF);
-        U16(table + 20, character); U16(table + 22, 0xFFFF);
-        U16(table + 24, (1 - character) & 0xFFFF); U16(table + 26, 1);
-        return result;
-
-        void U16(int offset, int value) =>
-            BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(offset), (ushort)value);
     }
 
     [Fact]

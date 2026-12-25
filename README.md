@@ -113,4 +113,4 @@ See the [KillerPDF application changelog](CHANGELOG.md) and [The KillerPDF.Engin
 
 ## License
 
-GPLv3. See [LICENSE](LICENSE). If you fork, modify, or redistribute KillerPDF, your version must also be released under GPLv3 with source available. No exceptions for commercial rebrands.
+GPLv3. See [LICENSE](LICENSE). The engine in `engine/` is upstream's v2.0.1 and is licensed MPL-2.0 ([engine/LICENSE](engine/LICENSE)); notices for what it carries are in [engine/THIRD-PARTY-NOTICES.txt](engine/THIRD-PARTY-NOTICES.txt). If you fork, modify, or redistribute KillerPDF, your version must also be released under GPLv3 with source available. No exceptions for commercial rebrands.

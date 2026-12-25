@@ -165,6 +165,20 @@ public sealed class PdfSignatureReaderTests
     }
 
     [Fact]
+    public void Inspect_ListsUnsignedFieldWithoutVerificationResults()
+    {
+        PdfDocument document = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage()
+            .AddSignatureField(0, "approval", 20, 20, 160, 40)
+            .Build());
+
+        string text = PdfSignatureInspection.Inspect(document).ToText();
+
+        Assert.Contains("approval" + Environment.NewLine + "  Signed: No", text);
+        Assert.DoesNotContain("Cryptographic integrity", text);
+    }
+
+    [Fact]
     public void Read_TreatsEmptySignatureStringAsUnsigned()
     {
         PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
@@ -208,6 +222,12 @@ public sealed class PdfSignatureReaderTests
             }, new PdfSignatureOptions
             {
                 FieldName = "certification",
+                SignerName = "Steve",
+                Reason = "Approval",
+                Location = "Seattle",
+                ContactInformation = "thekiller.net",
+                SigningTime = new DateTimeOffset(2026, 9, 3, 12, 34, 56,
+                    TimeSpan.FromHours(-7)),
                 CertificationPermission =
                     PdfSignatureCertificationPermission.FormFillingAndSignatures,
                 ReservedSignatureSize = 16
@@ -232,6 +252,12 @@ public sealed class PdfSignatureReaderTests
         Assert.True(certification.CoversWholeDocument);
         Assert.Equal("Adobe.PPKLite", certification.Filter);
         Assert.Equal("ETSI.CAdES.detached", certification.SubFilter);
+        Assert.Equal("Steve", certification.SignerName);
+        Assert.Equal("Approval", certification.Reason);
+        Assert.Equal("Seattle", certification.Location);
+        Assert.Equal("thekiller.net", certification.ContactInformation);
+        Assert.Equal(new DateTimeOffset(2026, 9, 3, 12, 34, 56,
+            TimeSpan.FromHours(-7)), certification.SigningTime);
         Assert.Equal(16, certification.Contents.Length);
         Assert.True(certification.HasValidCmsEncoding);
         Assert.Equal([0x30, 0x01, 0x00], certification.Cms.ToArray());
@@ -242,6 +268,32 @@ public sealed class PdfSignatureReaderTests
         Assert.False(approval.IsSigned);
         Assert.False(approval.IsCertificationSignature);
         Assert.Null(approval.ByteRange);
+    }
+
+    [Fact]
+    public void Read_AcceptsUniversalTimeSigningTimeWithAnOffset()
+    {
+        byte[] source = new PdfDocumentBuilder()
+            .AddBlankPage()
+            .AddSignatureField(0, "approval", 20, 20, 160, 40)
+            .Build();
+        byte[] signed = PdfDetachedSignatureWriter.Sign(PdfDocument.Open(source),
+            _ => [0x30, 0x01, 0x00], new PdfSignatureOptions
+            {
+                FieldName = "approval",
+                SigningTime = new DateTimeOffset(2014, 7, 24, 18, 37, 56, TimeSpan.FromHours(-4)),
+                ReservedSignatureSize = 16
+            });
+        // Adobe signers write Z followed by a zero offset. A trailing space keeps the length, so
+        // the byte range and cross-reference offsets still hold.
+        string text = Encoding.Latin1.GetString(signed);
+        const string written = "(D:20140724183756-04'00')";
+        Assert.Contains(written, text, StringComparison.Ordinal);
+        byte[] adobe = Encoding.Latin1.GetBytes(text.Replace(written, "(D:20140724223756Z00'00) ", StringComparison.Ordinal));
+
+        PdfSignatureInfo signature = Assert.Single(PdfSignatureReader.Read(PdfDocument.Open(adobe)));
+
+        Assert.Equal(new DateTimeOffset(2014, 7, 24, 22, 37, 56, TimeSpan.Zero), signature.SigningTime);
     }
 
     [Fact]
@@ -436,7 +488,7 @@ public sealed class PdfSignatureReaderTests
     }
 
     [Fact]
-    public void Read_RejectsSignedValueWithoutSignatureDictionaryType()
+    public void Read_AcceptsSignedValueWithoutSignatureDictionaryType()
     {
         byte[] source = new PdfDocumentBuilder()
             .AddBlankPage()
@@ -466,14 +518,58 @@ public sealed class PdfSignatureReaderTests
                 new PdfDictionary(signature.Where(entry => !entry.Key.Equals(Name("Type")))))
             .Build());
 
-        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
-            PdfSignatureReader.Read(malformed));
-
-        Assert.Contains("does not declare /Type /Sig", error.Message, StringComparison.Ordinal);
+        // /Type is optional in a signature dictionary, and DocuSign output leaves it out.
+        Assert.True(Assert.Single(PdfSignatureReader.Read(malformed)).IsSigned);
     }
 
     [Fact]
-    public void Read_RejectsCertificationTargetWithoutSignatureDictionaryType()
+    public void Read_IdentifiesDocumentTimestampDictionaries()
+    {
+        byte[] source = new PdfDocumentBuilder()
+            .AddBlankPage()
+            .AddSignatureField(0, "timestamp", 20, 20, 160, 40)
+            .Build();
+        PdfDocument signed = PdfDocument.Open(PdfDetachedSignatureWriter.Sign(
+            PdfDocument.Open(source), _ => [1], new PdfSignatureOptions
+            {
+                FieldName = "timestamp",
+                ReservedSignatureSize = 8
+            }));
+        PdfDictionary catalog = Assert.IsType<PdfDictionary>(signed.Resolve(
+            Assert.IsType<PdfIndirectReference>(signed.Trailer[Name("Root")])));
+        PdfObject formValue = catalog[Name("AcroForm")];
+        PdfDictionary form = formValue is PdfIndirectReference formReference
+            ? Assert.IsType<PdfDictionary>(signed.Resolve(formReference))
+            : Assert.IsType<PdfDictionary>(formValue);
+        PdfDictionary field = Assert.IsType<PdfDictionary>(signed.Resolve(
+            Assert.IsType<PdfIndirectReference>(
+                Assert.Single(Assert.IsType<PdfArray>(form[Name("Fields")])))));
+        PdfIndirectReference signatureReference = Assert.IsType<PdfIndirectReference>(
+            field[Name("V")]);
+        PdfDictionary signature = Assert.IsType<PdfDictionary>(
+            signed.Resolve(signatureReference));
+        PdfDictionary timestamp = new(signature.Select(entry =>
+            entry.Key.Equals(Name("Type"))
+                ? new KeyValuePair<PdfName, PdfObject>(entry.Key, Name("DocTimeStamp"))
+                : entry.Key.Equals(Name("SubFilter"))
+                    ? new KeyValuePair<PdfName, PdfObject>(entry.Key, Name("ETSI.RFC3161"))
+                    : entry));
+        PdfDocument document = PdfDocument.Open(new PdfIncrementalUpdateBuilder(signed)
+            .ReplaceObject(signatureReference.ObjectNumber, timestamp).Build());
+
+        PdfSignatureInfo result = Assert.Single(PdfSignatureReader.Read(document));
+        PdfSignatureInspectionReport report = PdfSignatureInspection.Inspect(document);
+
+        Assert.True(result.IsDocumentTimestamp);
+        Assert.Equal("ETSI.RFC3161", result.SubFilter);
+        Assert.Contains("Document timestamp: Yes", report.ToText());
+        Assert.Contains("RFC 3161 document timestamp token is invalid",
+            Assert.Single(report.Entries).Verification.Error, StringComparison.Ordinal);
+        Assert.Contains("\"isDocumentTimestamp\":true", report.ToJson());
+    }
+
+    [Fact]
+    public void Read_AcceptsCertificationTargetWithoutSignatureDictionaryType()
     {
         byte[] source = new PdfDocumentBuilder()
             .AddBlankPage()
@@ -498,11 +594,7 @@ public sealed class PdfSignatureReaderTests
                 new PdfDictionary(signature.Where(entry => !entry.Key.Equals(Name("Type")))))
             .Build());
 
-        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
-            PdfSignatureReader.Read(malformed));
-
-        Assert.Contains("catalog certification signature does not declare /Type /Sig",
-            error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(Assert.Single(PdfSignatureReader.Read(malformed)).IsSigned);
     }
 
     [Fact]

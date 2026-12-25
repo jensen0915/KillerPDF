@@ -7,10 +7,13 @@ KillerPDF.App.runtimeconfig.json
 KillerPdf.Engine.dll
 KillerPdf.Engine.xml
 LICENSE
+openjp2.dll
+OpenJPEG-LICENSE.txt
 pdf-file.ico
 pdfium.dll
 SixLabors.Fonts.dll
 Tesseract.dll
+THIRD-PARTY-NOTICES.txt
 UglyToad.PdfPig.Core.dll
 UglyToad.PdfPig.dll
 UglyToad.PdfPig.DocumentLayoutAnalysis.dll

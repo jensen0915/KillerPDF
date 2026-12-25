@@ -6,8 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
 
 ## [Unreleased]
 
+### Changed
+
+- The PDF engine, which opens, edits, saves, merges, fills and signs files, is now the original project's v2.0.1 engine instead of the one from v1.8.91. Pages are still drawn with PDFium and the interface is the same. Three fork changes were carried over: Chinese text in a visible signature, encoding maps named after their contents so Adobe Reader does not show boxes, and form fields that stay readable when their alignment entry is malformed. The engine's optional ONNX OCR is left out, so no new package is added. The engine is licensed MPL-2.0 from this version; the app stays GPLv3. PDF 引擎換成原專案 v2.0.1，畫面顯示與操作介面不變。
+
 ### Fixed
 
+- Forms that use the same field names merge, and a page with form fields can be duplicated. A repeated name gets a number, so a second `applicant` becomes `applicant_2`, and both keep their values. These used to stop with "Merged AcroForms must have unique field names". 欄位名稱相同的表單可以合併，有表單欄位的頁面可以複製。
+- Pages whose fonts leave out the optional cap height, as some PDF tools write them, can be merged, extracted and duplicated instead of being refused. 字型缺少大寫高度資訊的 PDF 可以合併、擷取與複製頁面。
+- PDFs that mark their form or comments as empty with `null` can be merged, extracted and duplicated. 以 null 標示沒有表單或註解的 PDF 可以合併、擷取與複製頁面。
 - Picked from upstream v2.0.0 (7169920d): an image watermark from Stamp stays upright in the saved, exported and printed file instead of coming out upside down, on turned pages too. The preview already showed it upright. 圖片浮水印存檔、匯出與列印後不再上下顛倒。
 - Ported from upstream v1.9.10 (5ae2cf0a, #557): print jobs, from the print window and the command line, send each page as an opaque image instead of one with a transparency channel, which some printer apps, such as Canon's print helper on the Windows IPP Class Driver, crashed on while Windows showed the job as printed. If the usual page renderer fails, the fallback's see-through paper is filled with white first, so it does not print black. 列印改送不透明的頁面圖，避免部分印表機程式當掉、Windows 卻顯示已列印。
 

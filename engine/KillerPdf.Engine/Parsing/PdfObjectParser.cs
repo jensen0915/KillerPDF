@@ -9,23 +9,51 @@ namespace KillerPdf.Engine.Parsing;
 public sealed class PdfObjectParser(
     ReadOnlyMemory<byte> source,
     int startOffset,
-    Func<PdfIndirectReference, long>? streamLengthResolver = null)
+    Func<PdfIndirectReference, long>? streamLengthResolver = null,
+    bool allowDuplicateDictionaryKeys = false)
 {
     /// <summary>Maximum nested array and dictionary depth accepted by the object parser.</summary>
     public const int MaximumNestingDepth = 256;
 
     private static readonly PdfName LengthName = new("Length"u8);
+    private static readonly PdfName FilterName = new("Filter"u8);
 
     private readonly ReadOnlyMemory<byte> _source = source;
-    private readonly PdfTokenizer _tokenizer = new(source, startOffset);
+    private readonly PdfTokenizer _tokenizer = new(source, startOffset)
+    {
+        CompatibilityRecovery = allowDuplicateDictionaryKeys
+    };
     private readonly Func<PdfIndirectReference, long>? _streamLengthResolver = streamLengthResolver;
+    private readonly bool _allowDuplicateDictionaryKeys = allowDuplicateDictionaryKeys;
     private readonly List<PdfToken> _lookahead = [];
+    private bool _allowIndirectReferences = true;
+
+    internal bool ShareOwnedStreamData { get; init; }
+
+    internal static PdfObjectParser ForContent(ReadOnlyMemory<byte> source,
+        bool compatibilityRecovery = false)
+    {
+        var parser = new PdfObjectParser(source, null, compatibilityRecovery) { _allowIndirectReferences = false };
+        parser._tokenizer.ContentNumbers = true;
+        return parser;
+    }
+
+    internal PdfToken PeekContentToken() => Peek();
+    internal PdfToken TakeContentToken() => Take();
+    internal int ContentPosition => _lookahead.Count == 0 ? _tokenizer.Position
+        : throw new InvalidOperationException("Content lookahead must be consumed before reading raw bytes.");
+    internal void SetContentPosition(int position)
+    {
+        _lookahead.Clear();
+        _tokenizer.SetRawPosition(position);
+    }
 
     /// <summary>Creates a parser positioned at the beginning of a PDF byte sequence.</summary>
     public PdfObjectParser(
         ReadOnlyMemory<byte> source,
-        Func<PdfIndirectReference, long>? streamLengthResolver = null)
-        : this(source, 0, streamLengthResolver)
+        Func<PdfIndirectReference, long>? streamLengthResolver = null,
+        bool allowDuplicateDictionaryKeys = false)
+        : this(source, 0, streamLengthResolver, allowDuplicateDictionaryKeys)
     {
     }
 
@@ -45,6 +73,13 @@ public sealed class PdfObjectParser(
     /// <summary>Parses one complete indirect object declaration.</summary>
     public PdfIndirectObject ParseIndirectObject() =>
         ParseIndirectObjectCore(out _);
+
+    internal PdfIndirectObject ParseIndirectObject(out int endOffset)
+    {
+        PdfIndirectObject result = ParseIndirectObjectCore(out _);
+        endOffset = _tokenizer.Position;
+        return result;
+    }
 
     internal PdfIndirectObject ParseIndirectDictionaryObject(
         out int dictionaryEndOffset)
@@ -66,7 +101,10 @@ public sealed class PdfObjectParser(
         RequireKeyword(objToken, "obj", "An indirect object header must end with the obj keyword");
         ValidateReference(objectNumber, generation, objectNumberToken.Offset);
 
-        PdfObject value = ParseObject(0);
+        PdfObject value = _allowDuplicateDictionaryKeys
+            && TryFindDamagedDictionaryOpening(objToken.Offset + objToken.Length, out int dictionaryBody)
+                ? ParseDamagedDictionary(dictionaryBody)
+                : ParseObject(0);
         valueEndOffset = _tokenizer.Position;
         PdfToken endToken = Take();
         if (IsKeyword(endToken, "stream"))
@@ -77,10 +115,70 @@ public sealed class PdfObjectParser(
             value = ParseStream(dictionary, endToken.Offset);
             endToken = Take();
         }
+        else if (_allowDuplicateDictionaryKeys && !IsKeyword(endToken, "endobj")
+            && value is PdfDictionary streamDictionary
+            && (streamDictionary.ContainsKey(LengthName) || streamDictionary.ContainsKey(FilterName)))
+        {
+            // The stream keyword is missing. Common viewers treat a dictionary with stream
+            // entries followed by data as the stream itself.
+            _lookahead.Clear();
+            _tokenizer.SetRawPosition(valueEndOffset);
+            value = ParseStream(streamDictionary, valueEndOffset);
+            endToken = Take();
+        }
 
+        if (_allowDuplicateDictionaryKeys && !IsKeyword(endToken, "endobj"))
+            endToken = SkipToEndObject(endToken);
         RequireKeyword(endToken, "endobj", "An indirect object must end with the endobj keyword");
 
         return new PdfIndirectObject((int)objectNumber, (int)generation, value, objectNumberToken.Offset);
+    }
+
+    // A dictionary whose first delimiter byte was overwritten by a letter ("E< /Key ...>>", as in
+    // PDFBOX-4352-0). Common viewers still read the dictionary; recovery accepts exactly one
+    // letter followed by '<' and then whitespace and a name.
+    private bool TryFindDamagedDictionaryOpening(int position, out int body)
+    {
+        body = -1;
+        ReadOnlySpan<byte> source = _source.Span;
+        while (position < source.Length && IsWhitespace(source[position])) position++;
+        if (position + 3 >= source.Length || !char.IsAsciiLetter((char)source[position])
+            || source[position + 1] != (byte)'<') return false;
+        int next = position + 2;
+        while (next < source.Length && IsWhitespace(source[next])) next++;
+        if (next == position + 2 || next >= source.Length || source[next] != (byte)'/') return false;
+        body = position + 2;
+        return true;
+    }
+
+    private PdfDictionary ParseDamagedDictionary(int body)
+    {
+        _lookahead.Clear();
+        _tokenizer.SetRawPosition(body);
+        return ParseDictionary(1, body - 2);
+    }
+
+    private static bool IsWhitespace(byte value) =>
+        value is 0 or 9 or 10 or 12 or 13 or 32;
+
+    private PdfToken SkipToEndObject(PdfToken current)
+    {
+        // Skip stray bytes between a value and its endobj keyword, but never run into the next
+        // object header. An unterminated object ends where the next object begins.
+        ReadOnlySpan<byte> source = _source.Span;
+        int start = Math.Min(current.Offset, source.Length);
+        int limit = Math.Min(source.Length, start + 4096);
+        int relative = source[start..limit].IndexOf("endobj"u8);
+        int nextObject = source[start..limit].IndexOf(" obj"u8);
+        if (relative >= 0 && (nextObject < 0 || relative < nextObject))
+        {
+            _lookahead.Clear();
+            _tokenizer.SetRawPosition(start + relative);
+            return Take();
+        }
+        _lookahead.Clear();
+        _tokenizer.SetRawPosition(start);
+        return new PdfToken(PdfTokenKind.Keyword, start, 0, "endobj"u8.ToArray());
     }
 
     private PdfObject ParseObject(int depth)
@@ -95,7 +193,7 @@ public sealed class PdfObjectParser(
             PdfTokenKind.Boolean => new PdfBoolean(token.Value.Span.SequenceEqual("true"u8)),
             PdfTokenKind.Integer => ParseIntegerOrReference(token),
             PdfTokenKind.Real => ParseReal(token),
-            PdfTokenKind.Name => new PdfName(token.Value.Span),
+            PdfTokenKind.Name => PdfName.FromParsed(token.Value.Span),
             PdfTokenKind.LiteralString => new PdfString(token.Value.Span, PdfStringForm.Literal),
             PdfTokenKind.HexString => new PdfString(token.Value.Span, PdfStringForm.Hexadecimal),
             PdfTokenKind.ArrayStart => ParseArray(depth + 1, token.Offset),
@@ -107,7 +205,13 @@ public sealed class PdfObjectParser(
 
     private PdfObject ParseIntegerOrReference(PdfToken first)
     {
+        if (!_allowIndirectReferences
+            && !long.TryParse(first.Value.Span, NumberStyles.AllowLeadingSign,
+                CultureInfo.InvariantCulture, out _))
+            return ParseReal(first);
+
         long value = ParseInteger(first);
+        if (!_allowIndirectReferences) return new PdfInteger(value);
         if (Peek().Kind != PdfTokenKind.Integer
             || Peek(1).Kind != PdfTokenKind.Keyword
             || !Peek(1).Value.Span.SequenceEqual("R"u8))
@@ -122,13 +226,20 @@ public sealed class PdfObjectParser(
 
     private static PdfReal ParseReal(PdfToken token)
     {
-        if (!double.TryParse(token.Value.Span, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+        if (!double.TryParse(WithoutStrayMinus(token.Value.Span),
+                             NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
                              CultureInfo.InvariantCulture, out double value)
             || !double.IsFinite(value))
             throw Error("The real number is outside the supported finite range", token.Offset);
 
         return new PdfReal(value);
     }
+
+    // The tokenizer lets a stray minus through in content streams only, and it is skipped.
+    internal static ReadOnlySpan<byte> WithoutStrayMinus(ReadOnlySpan<byte> number) =>
+        number.Length > 1 && number[1..].Contains((byte)'-')
+            ? (byte[])[number[0], .. number[1..].ToArray().Where(character => character != (byte)'-')]
+            : number;
 
     private PdfArray ParseArray(int depth, int start)
     {
@@ -144,26 +255,73 @@ public sealed class PdfObjectParser(
         return new PdfArray(items);
     }
 
+    // One reusable collection array per open dictionary on this thread, so a parsed dictionary
+    // allocates only its finished entries. Rented and returned in nesting order; a parser started
+    // by a stream-length lookup nests above the one that started it.
+    [ThreadStatic] private static List<KeyValuePair<PdfName, PdfObject>[]>? t_dictionaryScratch;
+    [ThreadStatic] private static int t_dictionaryScratchInUse;
+
     private PdfDictionary ParseDictionary(int depth, int start)
     {
-        var entries = new Dictionary<PdfName, PdfObject>();
+        List<KeyValuePair<PdfName, PdfObject>[]> pool = t_dictionaryScratch ??= [];
+        int slot = t_dictionaryScratchInUse++;
+        if (slot == pool.Count) pool.Add(new KeyValuePair<PdfName, PdfObject>[PdfDictionary.SmallLimit]);
+        KeyValuePair<PdfName, PdfObject>[] scratch = pool[slot];
+        try
+        {
+            return ParseDictionaryEntries(new PdfDictionary.Builder(scratch), depth, start);
+        }
+        finally
+        {
+            Array.Clear(scratch);
+            t_dictionaryScratchInUse--;
+        }
+    }
+
+    // An entry whose value is null is the same as no entry (ISO 32000-2, 7.3.7). These catalog, page and resource
+    // entries are asked for all over the engine, so a null one is left out here. Any other keeps its null: the data
+    // saved with editable page text holds one, and a hash covers it.
+    private static readonly HashSet<PdfName> OptionalEntries =
+    [
+        new("AcroForm"u8), new("Annots"u8), new("Dests"u8), new("MarkInfo"u8), new("Metadata"u8), new("Names"u8),
+        new("OCProperties"u8), new("OpenAction"u8), new("Outlines"u8), new("PageLabels"u8), new("StructTreeRoot"u8),
+        new("ViewerPreferences"u8),
+        new("ColorSpace"u8), new("ExtGState"u8), new("Font"u8), new("Pattern"u8), new("ProcSet"u8),
+        new("Properties"u8), new("Shading"u8), new("XObject"u8)
+    ];
+
+    private PdfDictionary ParseDictionaryEntries(PdfDictionary.Builder entries, int depth, int start)
+    {
         while (Peek().Kind != PdfTokenKind.DictionaryEnd)
         {
             PdfToken keyToken = Take();
             if (keyToken.Kind == PdfTokenKind.EndOfInput)
                 throw Error("Unterminated PDF dictionary", start);
             if (keyToken.Kind != PdfTokenKind.Name)
+            {
+                if (_allowDuplicateDictionaryKeys && keyToken.Kind
+                    is not (PdfTokenKind.ArrayEnd or PdfTokenKind.ArrayStart
+                        or PdfTokenKind.DictionaryStart))
+                    continue;
                 throw Error("A PDF dictionary key must be a name", keyToken.Offset);
+            }
 
-            var key = new PdfName(keyToken.Value.Span);
-            if (entries.ContainsKey(key))
+            var key = PdfName.FromParsed(keyToken.Value.Span);
+            if (_allowDuplicateDictionaryKeys && Peek().Kind == PdfTokenKind.DictionaryEnd)
+            {
+                // A trailing key with no value is dropped, as mainstream viewers do.
+                continue;
+            }
+            PdfObject value = ParseObject(depth);
+            if (value is PdfNull && OptionalEntries.Contains(key)) continue;
+            if (entries.TryAdd(key, value)) continue;
+            if (!_allowDuplicateDictionaryKeys)
                 throw Error($"The PDF dictionary contains the duplicate key {key}", keyToken.Offset);
-
-            entries.Add(key, ParseObject(depth));
+            entries.Set(key, value);
         }
 
         Take();
-        return new PdfDictionary(entries);
+        return entries.Build();
     }
 
     private PdfStream ParseStream(PdfDictionary dictionary, int streamKeywordOffset)
@@ -173,18 +331,42 @@ public sealed class PdfObjectParser(
 
         ConsumeStreamOpeningLineEnding(streamKeywordOffset);
         int dataOffset = _tokenizer.Position;
-        int length = ResolveStreamLength(dictionary, streamKeywordOffset);
+        int length;
+        try
+        {
+            length = ResolveStreamLength(dictionary, streamKeywordOffset);
+        }
+        catch (FormatException) when (_allowDuplicateDictionaryKeys)
+        {
+            return RecoverStream(dictionary, dataOffset, -1, streamKeywordOffset);
+        }
         if (_tokenizer.RemainingByteCount < length)
+        {
+            if (_allowDuplicateDictionaryKeys)
+                return RecoverStream(dictionary, dataOffset, -1, streamKeywordOffset);
             throw Error("The stream payload is shorter than its Length entry", dataOffset);
+        }
 
         ReadOnlyMemory<byte> encodedData = _tokenizer.ReadRawBytes(length);
         ConsumeStreamClosingLineEnding(dataOffset + length);
 
-        PdfToken endStream = Take();
+        PdfToken endStream;
+        try
+        {
+            endStream = Take();
+        }
+        catch (PdfSyntaxException) when (_allowDuplicateDictionaryKeys)
+        {
+            // An incorrect Length can leave the tokenizer inside encoded data.
+            return RecoverStream(dictionary, dataOffset, length, streamKeywordOffset);
+        }
         if (!IsKeyword(endStream, "endstream"))
             return RecoverStream(dictionary, dataOffset, length, streamKeywordOffset);
-        return new PdfStream(dictionary, encodedData.Span);
+        return CreateStream(dictionary, encodedData);
     }
+
+    private PdfStream CreateStream(PdfDictionary dictionary, ReadOnlyMemory<byte> data) =>
+        ShareOwnedStreamData ? PdfStream.FromOwnedData(dictionary, data) : new PdfStream(dictionary, data.Span);
 
     private PdfStream RecoverStream(
         PdfDictionary dictionary,
@@ -195,7 +377,12 @@ public sealed class PdfObjectParser(
         ReadOnlySpan<byte> marker = "endstream"u8;
         ReadOnlySpan<byte> source = _source.Span;
         int searchStart = dataOffset;
-        int searchEnd = Math.Min(source.Length, checked(dataOffset + Math.Max(declaredLength, 0) + 1_048_576));
+        // Without a usable Length the payload can be any size, so the search runs to the end of
+        // the file; a scanner app writing an image's decoded size as its Length overran the 1 MB
+        // window and the page rendered blank (#531).
+        int searchEnd = declaredLength < 0
+            ? source.Length
+            : (int)Math.Min(source.Length, (long)dataOffset + declaredLength + 1_048_576);
         int expectedEnd = Math.Min(source.Length, checked(dataOffset + declaredLength));
         int best = -1;
         int bestDistance = int.MaxValue;
@@ -219,10 +406,33 @@ public sealed class PdfObjectParser(
                     best = candidate;
                     bestDistance = distance;
                 }
+                // Candidates only move away from the expected end once they reach it, so the nearest is found.
+                if (candidate >= expectedEnd) break;
             }
             searchStart = candidate + 1;
         }
 
+        if (best < 0 && _allowDuplicateDictionaryKeys)
+        {
+            // No endstream at all. Common viewers end the payload at the object's endobj, or
+            // trust the declared length when it fits.
+            int endObject = source[dataOffset..searchEnd].IndexOf("endobj"u8);
+            if (endObject >= 0)
+            {
+                int payloadEnd = dataOffset + endObject;
+                if (payloadEnd > dataOffset && source[payloadEnd - 1] == (byte)'\n') payloadEnd--;
+                if (payloadEnd > dataOffset && source[payloadEnd - 1] == (byte)'\r') payloadEnd--;
+                _lookahead.Clear();
+                _tokenizer.SetRawPosition(dataOffset + endObject);
+                return CreateStream(dictionary, _source[dataOffset..payloadEnd]);
+            }
+            if (declaredLength >= 0 && dataOffset + declaredLength <= source.Length)
+            {
+                _lookahead.Clear();
+                _tokenizer.SetRawPosition(dataOffset + declaredLength);
+                return CreateStream(dictionary, _source.Slice(dataOffset, declaredLength));
+            }
+        }
         if (best < 0)
             throw Error("A stream payload must end with the endstream keyword", streamKeywordOffset);
 
@@ -234,7 +444,7 @@ public sealed class PdfObjectParser(
         PdfToken recoveredEnd = Take();
         RequireKeyword(recoveredEnd, "endstream",
             "A recovered stream payload must end with the endstream keyword");
-        return new PdfStream(dictionary, source[dataOffset..dataEnd]);
+        return CreateStream(dictionary, _source[dataOffset..dataEnd]);
     }
 
     private static bool IsPdfWhitespace(byte value) =>
@@ -343,7 +553,7 @@ public sealed class PdfObjectParser(
 
     private static bool IsKeyword(PdfToken token, string keyword) =>
         token.Kind == PdfTokenKind.Keyword
-        && token.Value.Span.SequenceEqual(System.Text.Encoding.ASCII.GetBytes(keyword));
+        && System.Text.Ascii.Equals(token.Value.Span, keyword);
 
     private PdfToken Peek(int distance = 0)
     {

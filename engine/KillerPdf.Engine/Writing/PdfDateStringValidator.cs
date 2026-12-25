@@ -1,13 +1,21 @@
-using System.Text;
 using KillerPdf.Engine.Objects;
 
 namespace KillerPdf.Engine.Writing;
 
 internal static class PdfDateStringValidator
 {
+    // A date is a text string (ISO 32000-2 7.9.4), so Microsoft Print To PDF's UTF-16BE dates are dates too.
     public static bool IsValid(PdfString date)
     {
-        string text = Encoding.Latin1.GetString(date.Bytes.Span);
+        string text;
+        try
+        {
+            text = PdfUnicodeEncoding.DecodeTextString(date.Bytes.Span, "A PDF date");
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
         if (text.Length < 6 || text[0] != 'D' || text[1] != ':') return false;
         int index = 2;
         if (!ReadDigits(text, ref index, 4, out int year) || year is < 1 or > 9999)
@@ -31,8 +39,9 @@ internal static class PdfDateStringValidator
             return false;
         if (index == text.Length) return true;
         if (componentCount != components.Length) return false;
-        if (text[index] == 'Z') return index + 1 == text.Length;
-        if (text[index] is not ('+' or '-')) return false;
+        // ISO 32000-1 7.9.4 lets Z carry an HH'mm offset too, as Adobe signers write Z00'00'.
+        if (text[index] == 'Z' && index + 1 == text.Length) return true;
+        if (text[index] is not ('+' or '-' or 'Z')) return false;
         index++;
         if (!ReadDigits(text, ref index, 2, out int offsetHour)
             || offsetHour > 23) return false;

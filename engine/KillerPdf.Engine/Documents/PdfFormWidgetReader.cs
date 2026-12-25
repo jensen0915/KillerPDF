@@ -5,8 +5,22 @@ using KillerPdf.Engine.Objects;
 namespace KillerPdf.Engine.Documents;
 
 /// <summary>Reads page widgets with inherited AcroForm field state.</summary>
-public static class PdfFormWidgetReader
+public sealed class PdfFormWidgetReader
 {
+    private readonly PdfDocument _document;
+    private readonly PdfPageTree _tree;
+
+    /// <summary>Creates a widget reader with one page-tree snapshot for an authenticated document.</summary>
+    public PdfFormWidgetReader(PdfDocument document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        _document = document;
+        _tree = PdfPageTree.Read(document);
+    }
+
+    /// <summary>Reads a page using the reader's captured page tree.</summary>
+    public IReadOnlyList<PdfFormWidgetInfo> Read(int pageIndex) => ReadPageCore(_document, _tree, pageIndex);
+
     private static readonly PdfName AnnotsName = Name("Annots");
     private static readonly PdfName SubtypeName = Name("Subtype");
     private static readonly PdfName WidgetName = Name("Widget");
@@ -14,28 +28,48 @@ public static class PdfFormWidgetReader
     private static readonly PdfName ParentName = Name("Parent");
     private static readonly PdfName FieldTypeName = Name("FT");
     private static readonly PdfName PartialName = Name("T");
+    private static readonly PdfName TooltipName = Name("TU");
+    private static readonly PdfName MappingName = Name("TM");
     private static readonly PdfName ValueName = Name("V");
+    private static readonly PdfName DefaultValueName = Name("DV");
     private static readonly PdfName DefaultAppearanceName = Name("DA");
+    private static readonly PdfName AlignmentName = Name("Q");
     private static readonly PdfName FlagsName = Name("Ff");
+    private static readonly PdfName AnnotationFlagsName = Name("F");
     private static readonly PdfName MaximumLengthName = Name("MaxLen");
-    private static readonly PdfName QuaddingName = Name("Q");
     private static readonly PdfName OptionsName = Name("Opt");
     private static readonly PdfName AppearanceName = Name("AP");
     private static readonly PdfName ActionName = Name("A");
     private static readonly PdfName AppearanceStateName = Name("AS");
     private static readonly PdfName NormalAppearanceName = Name("N");
     private static readonly PdfName AppearanceCharacteristicsName = Name("MK");
+    private static readonly PdfName CaptionName = Name("CA");
     private static readonly PdfName BackgroundColorName = Name("BG");
     private static readonly PdfName BorderColorName = Name("BC");
+    private static readonly PdfName BorderStyleName = Name("BS");
+    private static readonly PdfName LegacyBorderName = Name("Border");
     private static readonly PdfName CropBoxName = Name("CropBox");
     private static readonly PdfName MediaBoxName = Name("MediaBox");
     private static readonly PdfName RotateName = Name("Rotate");
+    private static readonly PdfName DefaultStyleName = Name("DS");
+    private static readonly PdfName ResourcesName = Name("Resources");
+    private static readonly PdfName FontName = Name("Font");
+    private static readonly PdfName BaseFontName = Name("BaseFont");
+    private static readonly PdfName DescendantFontsName = Name("DescendantFonts");
+    private static readonly PdfName FontDescriptorName = Name("FontDescriptor");
+    private static readonly PdfName FontFileName = Name("FontFile");
+    private static readonly PdfName FontFile2Name = Name("FontFile2");
+    private static readonly PdfName FontFile3Name = Name("FontFile3");
 
     /// <summary>Reads all valid form widgets on one zero-based page.</summary>
     public static IReadOnlyList<PdfFormWidgetInfo> ReadPage(PdfDocument document, int pageIndex)
     {
         ArgumentNullException.ThrowIfNull(document);
-        PdfPageTree tree = PdfPageTree.Read(document);
+        return ReadPageCore(document, PdfPageTree.Read(document), pageIndex);
+    }
+
+    private static IReadOnlyList<PdfFormWidgetInfo> ReadPageCore(PdfDocument document, PdfPageTree tree, int pageIndex)
+    {
         if (pageIndex < 0 || pageIndex >= tree.Pages.Count)
             throw new ArgumentOutOfRangeException(nameof(pageIndex));
         PdfPageTreeEntry page = tree.Pages[pageIndex];
@@ -62,11 +96,17 @@ public static class PdfFormWidgetReader
 
             PdfName? fieldType = null;
             string value = string.Empty;
+            string defaultValue = string.Empty;
+            string tooltip = string.Empty;
+            string mappingName = string.Empty;
             IReadOnlyList<string> values = [];
+            IReadOnlyList<string> defaultValues = [];
             string defaultAppearance = string.Empty;
+            string? defaultStyle = null;
+            PdfTextFieldAlignment alignment = PdfTextFieldAlignment.Left;
+            bool hasAlignment = false;
             long flags = 0;
             int maximumLength = 0;
-            long quadding = -1;
             List<PdfFormChoiceInfo> options = [];
             var nameParts = new List<string>();
             PdfDictionary? node = widget;
@@ -86,10 +126,33 @@ public static class PdfFormWidgetReader
                         partial.Bytes.Span, "An AcroForm /T value");
                     if (decoded.Length > 0) nameParts.Add(decoded);
                 }
+                if (tooltip.Length == 0 && node.TryGetValue(TooltipName, out PdfObject? tooltipValue))
+                {
+                    PdfString text = Resolve(document, tooltipValue, "An AcroForm /TU value") as PdfString
+                        ?? throw new InvalidOperationException("An AcroForm /TU value is not a string.");
+                    tooltip = PdfUnicodeEncoding.DecodeTextString(
+                        text.Bytes.Span, "An AcroForm /TU value");
+                }
+                if (mappingName.Length == 0
+                    && node.TryGetValue(MappingName, out PdfObject? mappingValue))
+                {
+                    PdfString text = Resolve(document, mappingValue,
+                        "An AcroForm /TM value") as PdfString
+                        ?? throw new InvalidOperationException(
+                            "An AcroForm /TM value is not a string.");
+                    mappingName = PdfUnicodeEncoding.DecodeTextString(
+                        text.Bytes.Span, "An AcroForm /TM value");
+                }
                 if (values.Count == 0 && node.TryGetValue(ValueName, out PdfObject? currentValue))
                 {
                     values = FieldValues(document, currentValue);
                     value = values.Count > 0 ? values[0] : string.Empty;
+                }
+                if (defaultValues.Count == 0
+                    && node.TryGetValue(DefaultValueName, out PdfObject? resetValue))
+                {
+                    defaultValues = FieldValues(document, resetValue);
+                    defaultValue = defaultValues.Count > 0 ? defaultValues[0] : string.Empty;
                 }
                 if (defaultAppearance.Length == 0
                     && node.TryGetValue(DefaultAppearanceName, out PdfObject? appearanceValue))
@@ -99,6 +162,23 @@ public static class PdfFormWidgetReader
                         ?? throw new InvalidOperationException("An AcroForm /DA value is not a string.");
                     defaultAppearance = PdfUnicodeEncoding.DecodeTextString(
                         appearance.Bytes.Span, "An AcroForm /DA value");
+                }
+                if (defaultStyle is null && node.TryGetValue(DefaultStyleName, out PdfObject? styleValue)
+                    && Resolve(document, styleValue, "An AcroForm /DS value") is PdfString styleText)
+                    defaultStyle = PdfUnicodeEncoding.DecodeTextString(styleText.Bytes.Span, "An AcroForm /DS value");
+                if (!hasAlignment && node.TryGetValue(AlignmentName, out PdfObject? alignmentValue))
+                {
+                    // Fork: /Q only affects how a value is aligned, so a malformed one (a real, a name,
+                    // out of range) reads as the nearest alignment or left instead of failing every
+                    // widget on the page.
+                    alignment = Resolve(document, alignmentValue, "An AcroForm /Q value") switch
+                    {
+                        PdfInteger integer => (PdfTextFieldAlignment)Math.Clamp(integer.Value, 0, 2),
+                        PdfReal real when double.IsFinite(real.Value) =>
+                            (PdfTextFieldAlignment)Math.Clamp((long)Math.Round(real.Value), 0, 2),
+                        _ => PdfTextFieldAlignment.Left
+                    };
+                    hasAlignment = true;
                 }
                 if (flags == 0 && node.TryGetValue(FlagsName, out PdfObject? flagsValue))
                     flags = Integer(document, flagsValue, "An AcroForm /Ff value");
@@ -110,15 +190,6 @@ public static class PdfFormWidgetReader
                         throw new InvalidOperationException("An AcroForm /MaxLen value is out of range.");
                     maximumLength = (int)length;
                 }
-                // /Q only affects how a value is aligned, so a malformed one (a real, a name) reads as
-                // left instead of failing every widget on the page.
-                if (quadding < 0 && node.TryGetValue(QuaddingName, out PdfObject? quaddingValue))
-                    quadding = Resolve(document, quaddingValue, "An AcroForm /Q value") switch
-                    {
-                        PdfInteger integer => Math.Clamp(integer.Value, 0, 2),
-                        PdfReal real when double.IsFinite(real.Value) => Math.Clamp((long)Math.Round(real.Value), 0, 2),
-                        _ => 0
-                    };
                 if (options.Count == 0 && node.TryGetValue(OptionsName, out PdfObject? optionsValue))
                     options = ReadOptions(document, optionsValue);
                 if (!node.TryGetValue(ParentName, out PdfObject? parentValue)) break;
@@ -130,8 +201,10 @@ public static class PdfFormWidgetReader
             }
             if (fieldType is null || nameParts.Count == 0) continue;
             nameParts.Reverse();
+            (bool underline, bool strikeThrough) = Editing.PdfIncrementalPageEditor.TextDecorationsOf(defaultStyle);
             (int objectNumber, int generation) = rawWidget is PdfIndirectReference reference
                 ? (reference.ObjectNumber, reference.Generation) : (0, 0);
+            (double borderWidth, PdfFormFieldBorderStyle borderStyle) = WidgetBorder(document, widget);
             result.Add(new PdfFormWidgetInfo
             {
                 PageIndex = pageIndex,
@@ -139,17 +212,31 @@ public static class PdfFormWidgetReader
                 ObjectNumber = objectNumber,
                 Generation = generation,
                 FieldName = string.Join('.', nameParts),
+                Tooltip = tooltip,
+                Caption = ButtonCaption(document, widget),
+                MappingName = mappingName,
                 FieldKind = FieldKind(fieldType),
                 Flags = flags,
+                AnnotationFlags = widget.TryGetValue(AnnotationFlagsName,
+                    out PdfObject? annotationFlagsValue)
+                    ? Integer(document, annotationFlagsValue, "A widget /F value") : 0,
                 Value = value,
                 Values = values,
+                DefaultValue = defaultValue,
+                DefaultValues = defaultValues,
                 DefaultAppearance = defaultAppearance,
+                AppearanceFontName = EmbeddedAppearanceFont(document, widget),
+                Underline = underline,
+                StrikeThrough = strikeThrough,
+                MarkedTransparent = HasEmptyBackground(document, widget),
+                Alignment = alignment,
                 BackgroundColor = WidgetColor(
                     document, widget, BackgroundColorName, "background"),
                 BorderColor = WidgetColor(
                     document, widget, BorderColorName, "border"),
+                BorderWidth = borderWidth,
+                BorderStyle = borderStyle,
                 MaximumLength = maximumLength,
-                Alignment = quadding < 0 ? PdfTextFieldAlignment.Left : (PdfTextFieldAlignment)quadding,
                 OnValue = ButtonOnValue(document, widget),
                 HasAction = widget.ContainsKey(ActionName),
                 HasAppearanceState = widget.ContainsKey(AppearanceStateName),
@@ -162,6 +249,110 @@ public static class PdfFormWidgetReader
             });
         }
         return result;
+    }
+
+    // The first font of the normal appearance's resources that carries its own font program. An
+    // appearance that cannot be read is treated as using no embedded font: this is display detail
+    // and must never stop a form from being read.
+    private static string EmbeddedAppearanceFont(PdfDocument document, PdfDictionary widget)
+    {
+        try
+        {
+            if (!widget.TryGetValue(AppearanceName, out PdfObject? appearanceValue)
+                || Resolve(document, appearanceValue, "A widget /AP value") is not PdfDictionary appearance
+                || !appearance.TryGetValue(NormalAppearanceName, out PdfObject? normalValue)
+                || Resolve(document, normalValue, "A widget normal appearance") is not PdfStream normal
+                || !normal.Dictionary.TryGetValue(ResourcesName, out PdfObject? resourcesValue)
+                || Resolve(document, resourcesValue, "An appearance /Resources value") is not PdfDictionary resources
+                || !resources.TryGetValue(FontName, out PdfObject? fontsValue)
+                || Resolve(document, fontsValue, "An appearance /Font value") is not PdfDictionary fonts)
+                return string.Empty;
+            foreach (KeyValuePair<PdfName, PdfObject> entry in fonts)
+            {
+                if (Resolve(document, entry.Value, "An appearance font") is not PdfDictionary font
+                    || !font.TryGetValue(BaseFontName, out PdfObject? baseFontValue)
+                    || Resolve(document, baseFontValue, "A font /BaseFont value") is not PdfName baseFont)
+                    continue;
+                PdfDictionary? described = font;
+                if (font.TryGetValue(DescendantFontsName, out PdfObject? descendantsValue))
+                    described = Resolve(document, descendantsValue, "A font /DescendantFonts value") is PdfArray { Count: > 0 } descendants
+                        ? Resolve(document, descendants[0], "A descendant font") as PdfDictionary
+                        : null;
+                if (described is null
+                    || !described.TryGetValue(FontDescriptorName, out PdfObject? descriptorValue)
+                    || Resolve(document, descriptorValue, "A /FontDescriptor value") is not PdfDictionary descriptor
+                    || !(descriptor.ContainsKey(FontFile2Name) || descriptor.ContainsKey(FontFile3Name)
+                        || descriptor.ContainsKey(FontFileName)))
+                    continue;
+                string name = baseFont.ValueAsLatin1();
+                int plus = name.IndexOf('+');
+                return plus >= 0 && plus + 1 < name.Length ? name[(plus + 1)..] : name;
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException) { }
+        return string.Empty;
+    }
+
+    private static bool HasEmptyBackground(PdfDocument document, PdfDictionary widget)
+    {
+        try
+        {
+            return widget.TryGetValue(AppearanceCharacteristicsName, out PdfObject? characteristicsValue)
+                && Resolve(document, characteristicsValue, "A widget /MK value") is PdfDictionary characteristics
+                && characteristics.TryGetValue(BackgroundColorName, out PdfObject? colorValue)
+                && Resolve(document, colorValue, "A widget background color") is PdfArray { Count: 0 };
+        }
+        catch (Exception error) when (error is not OutOfMemoryException) { return false; }
+    }
+
+    // The words a button shows. Any that cannot be read leave it without a caption.
+    private static string ButtonCaption(PdfDocument document, PdfDictionary widget)
+    {
+        try
+        {
+            return widget.TryGetValue(AppearanceCharacteristicsName, out PdfObject? characteristicsValue)
+                && Resolve(document, characteristicsValue, "A widget /MK value") is PdfDictionary characteristics
+                && characteristics.TryGetValue(CaptionName, out PdfObject? captionValue)
+                && Resolve(document, captionValue, "A widget caption") is PdfString caption
+                ? PdfUnicodeEncoding.DecodeTextString(caption.Bytes.Span, "A widget caption") : string.Empty;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException) { return string.Empty; }
+    }
+
+    // The widget's /BS width and style, or the width in a legacy /Border array. A value the reader cannot
+    // use keeps the PDF default of a 1-point solid border.
+    private static (double Width, PdfFormFieldBorderStyle Style) WidgetBorder(PdfDocument document, PdfDictionary widget)
+    {
+        double width = 1;
+        PdfFormFieldBorderStyle style = PdfFormFieldBorderStyle.Solid;
+        try
+        {
+            if (widget.TryGetValue(BorderStyleName, out PdfObject? bsValue)
+                && Resolve(document, bsValue, "A widget /BS value") is PdfDictionary bs)
+            {
+                if (bs.TryGetValue(Name("W"), out PdfObject? widthValue)
+                    && Number(document, widthValue, "A widget border width") is var w
+                    && double.IsFinite(w) && w >= 0)
+                    width = w;
+                if (bs.TryGetValue(Name("S"), out PdfObject? styleValue)
+                    && Resolve(document, styleValue, "A widget border style") is PdfName name)
+                    style = name.ValueAsLatin1() switch
+                    {
+                        "D" => PdfFormFieldBorderStyle.Dashed,
+                        "B" => PdfFormFieldBorderStyle.Beveled,
+                        "I" => PdfFormFieldBorderStyle.Inset,
+                        "U" => PdfFormFieldBorderStyle.Underline,
+                        _ => PdfFormFieldBorderStyle.Solid
+                    };
+            }
+            else if (widget.TryGetValue(LegacyBorderName, out PdfObject? borderValue)
+                && Resolve(document, borderValue, "A widget /Border value") is PdfArray { Count: >= 3 } border
+                && Number(document, border[2], "A widget border width") is var legacy
+                && double.IsFinite(legacy) && legacy >= 0)
+                width = legacy;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException) { }
+        return (width, style);
     }
 
     private static PdfRgbColor? WidgetColor(

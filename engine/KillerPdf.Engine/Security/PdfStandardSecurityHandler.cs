@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using KillerPdf.Engine.Objects;
+using System.Security.Cryptography.X509Certificates;
 
 namespace KillerPdf.Engine.Security;
 
@@ -35,15 +36,18 @@ internal sealed class PdfStandardSecurityHandler
     private readonly CryptMethod _embeddedFileMethod;
     private readonly IReadOnlyDictionary<string, CryptMethod> _cryptFilters;
     private readonly bool _encryptMetadata;
+    private readonly bool _compatibilityRecovery;
 
     internal PdfPasswordAuthenticationRole AuthenticationRole { get; }
+    internal bool RecoveredUnnormalizedPassword { get; private init; }
+    internal bool RecoveredEmptyAesString { get; private set; }
     internal PdfDocumentPermissions Permissions { get; }
 
     private PdfStandardSecurityHandler(
         byte[] fileKey, CryptMethod stringMethod, CryptMethod streamMethod,
         CryptMethod embeddedFileMethod, bool encryptMetadata,
         int permissions, long revision, PdfPasswordAuthenticationRole authenticationRole,
-        IReadOnlyDictionary<string, CryptMethod>? cryptFilters = null)
+        IReadOnlyDictionary<string, CryptMethod>? cryptFilters = null, bool compatibilityRecovery = false)
     {
         _fileKey = fileKey;
         _stringMethod = stringMethod;
@@ -51,38 +55,94 @@ internal sealed class PdfStandardSecurityHandler
         _embeddedFileMethod = embeddedFileMethod;
         _cryptFilters = cryptFilters ?? new Dictionary<string, CryptMethod>();
         _encryptMetadata = encryptMetadata;
+        _compatibilityRecovery = compatibilityRecovery;
         Permissions = PdfDocumentPermissions.FromFlags(permissions, revision);
         AuthenticationRole = authenticationRole;
     }
 
+    internal static PdfStandardSecurityHandler? CreateUnencryptedPageGuard(PdfDictionary encryption)
+    {
+        RequireName(encryption, "Filter", "Standard");
+        long version = RequireInteger(encryption, "V");
+        long revision = RequireInteger(encryption, "R");
+        if ((version, revision) is not ((4, 4) or (5, 5) or (5, 6) or (6, 7)))
+            return null;
+        string? requiredMethod = version switch { 5 => "AESV3", 6 => "AESV4", _ => null };
+        CryptMethod strings = ReadModernCryptFilter(encryption, "StrF", requiredMethod);
+        CryptMethod streams = ReadModernCryptFilter(encryption, "StmF", requiredMethod);
+        if (strings != CryptMethod.Identity || streams != CryptMethod.Identity) return null;
+        CryptMethod embeddedFiles = encryption.ContainsKey(Name("EFF"))
+            ? ReadModernCryptFilter(encryption, "EFF", requiredMethod) : streams;
+        return new PdfStandardSecurityHandler([], strings, streams, embeddedFiles,
+            ReadEncryptMetadata(encryption), 0, revision, PdfPasswordAuthenticationRole.None,
+            ReadCryptFilters(encryption, requiredMethod));
+    }
+
+    internal void EnsureUnencryptedStream(PdfStream stream,
+        Func<PdfIndirectReference, PdfObject> resolve)
+    {
+        PdfName? type = stream.Dictionary.TryGetValue(TypeName, out PdfObject? value)
+            ? ResolveStreamValue(value, resolve, "stream /Type") as PdfName : null;
+        if (type?.Equals(CrossReferenceName) == true) return;
+        CryptMethod method = ExplicitStreamMethod(stream.Dictionary, resolve)
+            ?? (type?.Equals(EmbeddedFileName) == true ? _embeddedFileMethod : _streamMethod);
+        if (method != CryptMethod.Identity
+            && (_encryptMetadata || type?.Equals(MetadataName) != true))
+            throw new PdfPasswordAuthenticationException(
+                "Authenticate the document before reading this encrypted stream.");
+    }
+
     internal static PdfStandardSecurityHandler Create(
-        PdfDictionary encryption, string password, ReadOnlyMemory<byte> permanentIdentifier)
+        PdfDictionary encryption, string password, ReadOnlyMemory<byte> permanentIdentifier,
+        bool compatibilityRecovery = false)
     {
         ArgumentNullException.ThrowIfNull(encryption);
         ArgumentNullException.ThrowIfNull(password);
         RequireName(encryption, "Filter", "Standard");
         long version = RequireInteger(encryption, "V");
         long revision = RequireInteger(encryption, "R");
-        if ((version, revision) is (1, 2) or (2, 3) or (4, 4))
+        if ((version, revision) is (1, 2) or (2, 3) or (4, 4)
+            || compatibilityRecovery && (version, revision) == (1, 3))
             return CreateLegacy(
-                encryption, password, permanentIdentifier.Span, version, revision);
-        if (version != 5 || revision is not (5 or 6))
+                encryption, password, permanentIdentifier.Span, version, revision,
+                compatibilityRecovery);
+        bool aesGcm = (version, revision) == (6, 7);
+        if (!aesGcm && (version != 5 || revision is not (5 or 6)))
             throw new NotSupportedException(
                 $"Standard security handler V={version}, R={revision} is not supported.");
-        if (RequireInteger(encryption, "Length") != 256)
+        bool recoverLength = compatibilityRecovery && !aesGcm;
+        long lengthBits = recoverLength && !encryption.ContainsKey(Name("Length"))
+            ? 256 : RequireInteger(encryption, "Length");
+        if (lengthBits != 256 && !(recoverLength && lengthBits == 32))
             throw new InvalidOperationException(
                 "AES-256 encryption requires a 256-bit encryption key.");
-        byte[] owner = RequireBytes(encryption, "O", 48);
-        byte[] user = RequireBytes(encryption, "U", 48);
+        byte[] owner = RequireBytes(encryption, "O", 48, compatibilityRecovery);
+        byte[] user = RequireBytes(encryption, "U", 48, compatibilityRecovery);
         byte[] ownerEncryptedKey = RequireBytes(encryption, "OE", 32);
         byte[] userEncryptedKey = RequireBytes(encryption, "UE", 32);
-        byte[] passwordBytes = PasswordBytes(password, revision == 6);
+        byte[] passwordBytes = PasswordBytes(password, revision >= 6);
         byte[]? fileKey = TryOwnerPassword(
             passwordBytes, owner, user, ownerEncryptedKey, revision);
         PdfPasswordAuthenticationRole authenticationRole = fileKey is null
             ? PdfPasswordAuthenticationRole.User
             : PdfPasswordAuthenticationRole.Owner;
         fileKey ??= TryUserPassword(passwordBytes, user, userEncryptedKey, revision);
+        bool recoveredUnnormalizedPassword = false;
+        if (fileKey is null && compatibilityRecovery && revision >= 6)
+        {
+            // Some legacy producers stored a hash of unnormalized Unicode. Try only
+            // the caller's exact UTF-8 bytes, after the normal SASLprep validation above.
+            // A matching password hash and authenticated Perms block remain mandatory.
+            byte[] originalBytes = PasswordBytes(password, normalize: false);
+            if (!originalBytes.AsSpan().SequenceEqual(passwordBytes))
+            {
+                fileKey = TryOwnerPassword(originalBytes, owner, user, ownerEncryptedKey, revision);
+                authenticationRole = fileKey is null
+                    ? PdfPasswordAuthenticationRole.User : PdfPasswordAuthenticationRole.Owner;
+                fileKey ??= TryUserPassword(originalBytes, user, userEncryptedKey, revision);
+                recoveredUnnormalizedPassword = fileKey is not null;
+            }
+        }
         if (fileKey is null)
             throw new PdfPasswordAuthenticationException("The PDF password is incorrect.");
         byte[] permissions = DecryptEcb(fileKey, RequireBytes(encryption, "Perms", 16));
@@ -91,25 +151,171 @@ internal sealed class PdfStandardSecurityHandler
                 "The PDF encryption permission block has invalid reserved bytes.");
         if (!permissions.AsSpan(9, 3).SequenceEqual("adb"u8))
             throw new CryptographicException("The PDF encryption permission block is invalid.");
-        int declaredPermissions = checked((int)RequireInteger(encryption, "P"));
-        ValidatePermissionFlags(declaredPermissions, revision);
+        int declaredPermissions = ReadPermissionFlags(encryption, compatibilityRecovery);
+        if (!compatibilityRecovery)
+            ValidatePermissionFlags(declaredPermissions, revision);
         if (BinaryPrimitives.ReadInt32LittleEndian(permissions) != declaredPermissions)
             throw new CryptographicException("The PDF encryption permissions do not authenticate.");
         bool encryptMetadata = ReadEncryptMetadata(encryption);
         if (permissions[8] != (encryptMetadata ? (byte)'T' : (byte)'F'))
             throw new CryptographicException("The PDF metadata-encryption setting does not authenticate.");
-        CryptMethod stringMethod = ReadModernCryptFilter(encryption, "StrF", "AESV3");
-        CryptMethod streamMethod = ReadModernCryptFilter(encryption, "StmF", "AESV3");
+        string requiredMethod = aesGcm ? "AESV4" : "AESV3";
+        CryptMethod stringMethod = ReadModernCryptFilter(encryption, "StrF", requiredMethod);
+        CryptMethod streamMethod = ReadModernCryptFilter(encryption, "StmF", requiredMethod);
         CryptMethod embeddedFileMethod = encryption.ContainsKey(Name("EFF"))
-            ? ReadModernCryptFilter(encryption, "EFF", "AESV3") : streamMethod;
+            ? ReadModernCryptFilter(encryption, "EFF", requiredMethod) : streamMethod;
         return new PdfStandardSecurityHandler(
             fileKey, stringMethod, streamMethod, embeddedFileMethod, encryptMetadata,
             declaredPermissions, revision, authenticationRole,
-            ReadCryptFilters(encryption, "AESV3"));
+            ReadCryptFilters(encryption, requiredMethod), compatibilityRecovery)
+        { RecoveredUnnormalizedPassword = recoveredUnnormalizedPassword };
+    }
+
+    internal static PdfStandardSecurityHandler CreateCertificate(
+        PdfDictionary encryption, X509Certificate2 recipient, Func<RSA?>? recipientKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(encryption);
+        ArgumentNullException.ThrowIfNull(recipient);
+        RequireName(encryption, "Filter", "Adobe.PubSec");
+        string subFilter = RequireNameValue(encryption, "SubFilter");
+        if (subFilter is not ("adbe.pkcs7.s4" or "adbe.pkcs7.s5"))
+            throw new NotSupportedException(
+                $"Certificate security subfilter /{subFilter} is not supported.");
+        long version = RequireInteger(encryption, "V");
+        if (version is not (2 or 4 or 5))
+            throw new NotSupportedException(
+                $"Certificate security V={version} is not supported.");
+        PdfDictionary? defaultCryptFilter = version >= 4
+            ? ReadSelectedCryptFilter(encryption, "StmF") : null;
+        long lengthBits = ReadCertificateKeyLength(encryption, defaultCryptFilter);
+        if (lengthBits is < 40 or > 256 || lengthBits % 8 != 0
+            || version == 5 && lengthBits != 256)
+            throw new InvalidOperationException(
+                "The certificate encryption key length is invalid.");
+        int fileKeyLength = checked((int)(lengthBits / 8));
+        PdfArray recipients = ReadCertificateRecipients(encryption, defaultCryptFilter);
+        ReadOnlyMemory<byte>[] blocks = [.. recipients.Cast<PdfString>()
+            .Select(value => value.Bytes)];
+        bool encryptMetadata = defaultCryptFilter is not null
+            && defaultCryptFilter.ContainsKey(Name("EncryptMetadata"))
+            ? ReadEncryptMetadata(defaultCryptFilter)
+            : ReadEncryptMetadata(encryption);
+        PdfCertificateRecipientMaterial material =
+            PdfCertificateRecipientEncryption.Open(
+                blocks, recipient, fileKeyLength, encryptMetadata, recipientKey);
+        CryptMethod stringMethod, streamMethod, embeddedFileMethod;
+        IReadOnlyDictionary<string, CryptMethod>? cryptFilters;
+        if (version == 2)
+        {
+            stringMethod = streamMethod = embeddedFileMethod = CryptMethod.Rc4;
+            cryptFilters = null;
+        }
+        else
+        {
+            stringMethod = ReadModernCryptFilter(encryption, "StrF", null);
+            streamMethod = ReadModernCryptFilter(encryption, "StmF", null);
+            embeddedFileMethod = encryption.ContainsKey(Name("EFF"))
+                ? ReadModernCryptFilter(encryption, "EFF", null) : streamMethod;
+            cryptFilters = ReadCryptFilters(encryption, null);
+        }
+        return new PdfStandardSecurityHandler(material.FileKey.ToArray(), stringMethod,
+            streamMethod, embeddedFileMethod, encryptMetadata,
+            material.PermissionFlags, 4, PdfPasswordAuthenticationRole.None,
+            cryptFilters);
+    }
+
+    private static long ReadCertificateKeyLength(
+        PdfDictionary encryption, PdfDictionary? defaultCryptFilter)
+    {
+        if (!encryption.TryGetValue(Name("Length"), out PdfObject? value))
+            defaultCryptFilter?.TryGetValue(Name("Length"), out value);
+        if (value is null) return 40;
+        if (value is not PdfInteger length)
+            throw new InvalidOperationException(
+                "The certificate encryption /Length value is not an integer.");
+        return length.Value is >= 5 and <= 32 ? length.Value * 8 : length.Value;
+    }
+
+    private static PdfDictionary ReadSelectedCryptFilter(
+        PdfDictionary encryption, string key)
+    {
+        if (!encryption.TryGetValue(Name(key), out PdfObject? filterValue)
+            || filterValue is not PdfName filter
+            || !encryption.TryGetValue(Name("CF"), out PdfObject? filtersValue)
+            || filtersValue is not PdfDictionary filters
+            || !filters.TryGetValue(filter, out PdfObject? selectedValue)
+            || selectedValue is not PdfDictionary selected)
+            throw new InvalidOperationException(
+                $"The certificate encryption crypt filter for /{key} is missing.");
+        return selected;
+    }
+
+    private static PdfArray ReadCertificateRecipients(
+        PdfDictionary encryption, PdfDictionary? defaultCryptFilter)
+    {
+        if (!encryption.TryGetValue(Name("Recipients"), out PdfObject? recipientsValue))
+            defaultCryptFilter?.TryGetValue(Name("Recipients"), out recipientsValue);
+        if (recipientsValue is not PdfArray recipients || recipients.Count == 0
+            || recipients.Any(value => value is not PdfString))
+            throw new InvalidOperationException(
+                "The certificate encryption /Recipients value is invalid.");
+        return recipients;
     }
 
     internal static (PdfStandardSecurityHandler Handler, PdfDictionary Dictionary)
-        CreateRevision6(PdfPasswordEncryptionOptions options)
+        CreateCertificate(PdfCertificateEncryptionOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.Recipients);
+        if (options.AllowHighQualityPrinting && !options.AllowLowQualityPrinting)
+            throw new ArgumentException(
+                "High-quality printing cannot be allowed when printing is disabled.",
+                nameof(options));
+        int permissions = -4;
+        SetPermission(3, options.AllowLowQualityPrinting);
+        SetPermission(4, options.AllowDocumentModification);
+        SetPermission(5, options.AllowContentCopying);
+        SetPermission(6, options.AllowAnnotationModification);
+        SetPermission(9, options.AllowFormFilling);
+        SetPermission(10, options.AllowAccessibilityExtraction);
+        SetPermission(11, options.AllowDocumentAssembly);
+        SetPermission(12, options.AllowHighQualityPrinting);
+        PdfCertificateRecipientMaterial material =
+            PdfCertificateRecipientEncryption.Create(
+                options.Recipients, permissions, options.EncryptMetadata);
+        PdfName filter = Name("DefaultCryptFilter");
+        PdfArray recipients = new(material.RecipientBlocks.Select(block =>
+            (PdfObject)new PdfString(block.Span, PdfStringForm.Hexadecimal)));
+        var dictionary = new PdfDictionary([
+            Pair("Filter", Name("Adobe.PubSec")),
+            Pair("SubFilter", Name("adbe.pkcs7.s5")),
+            Pair("V", new PdfInteger(5)), Pair("Length", new PdfInteger(256)),
+            Pair("Recipients", recipients),
+            Pair("EncryptMetadata", new PdfBoolean(options.EncryptMetadata)),
+            Pair("CF", new PdfDictionary([new KeyValuePair<PdfName, PdfObject>(filter,
+                new PdfDictionary([Pair("AuthEvent", Name("DocOpen")),
+                    Pair("CFM", Name("AESV3")), Pair("Length", new PdfInteger(32)),
+                    Pair("Recipients", recipients)]))])),
+            Pair("StmF", filter), Pair("StrF", filter), Pair("EFF", filter)
+        ]);
+        return (new PdfStandardSecurityHandler(material.FileKey.ToArray(),
+            CryptMethod.Aes256, CryptMethod.Aes256, CryptMethod.Aes256,
+            options.EncryptMetadata, permissions, 4,
+            PdfPasswordAuthenticationRole.None,
+            new Dictionary<string, CryptMethod> { ["DefaultCryptFilter"] = CryptMethod.Aes256 }),
+            dictionary);
+
+        static KeyValuePair<PdfName, PdfObject> Pair(string key, PdfObject value) =>
+            new(Name(key), value);
+        void SetPermission(int bit, bool allowed)
+        {
+            int mask = 1 << (bit - 1);
+            permissions = allowed ? permissions | mask : permissions & ~mask;
+        }
+    }
+
+    internal static (PdfStandardSecurityHandler Handler, PdfDictionary Dictionary)
+        CreateModernPassword(PdfPasswordEncryptionOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.UserPassword);
@@ -120,18 +326,23 @@ internal sealed class PdfStandardSecurityHandler
                 nameof(options));
         byte[] userPassword = PasswordBytes(options.UserPassword, normalize: true);
         byte[] ownerPassword = PasswordBytes(options.OwnerPassword, normalize: true);
+        bool aesGcm = options.Algorithm == PdfPasswordEncryptionAlgorithm.Aes256Gcm;
+        long version = aesGcm ? 6 : 5;
+        long revision = aesGcm ? 7 : 6;
+        string methodName = aesGcm ? "AESV4" : "AESV3";
+        CryptMethod method = aesGcm ? CryptMethod.Aes256Gcm : CryptMethod.Aes256;
         byte[] fileKey = RandomNumberGenerator.GetBytes(32);
         byte[] userValidationSalt = RandomNumberGenerator.GetBytes(8);
         byte[] userKeySalt = RandomNumberGenerator.GetBytes(8);
-        byte[] userHash = HashPassword(userPassword, userValidationSalt, null, 6);
+        byte[] userHash = HashPassword(userPassword, userValidationSalt, null, revision);
         byte[] user = [.. userHash, .. userValidationSalt, .. userKeySalt];
-        byte[] userKey = HashPassword(userPassword, userKeySalt, null, 6);
+        byte[] userKey = HashPassword(userPassword, userKeySalt, null, revision);
         byte[] userEncryptedKey = EncryptKey(userKey, fileKey);
         byte[] ownerValidationSalt = RandomNumberGenerator.GetBytes(8);
         byte[] ownerKeySalt = RandomNumberGenerator.GetBytes(8);
-        byte[] ownerHash = HashPassword(ownerPassword, ownerValidationSalt, user, 6);
+        byte[] ownerHash = HashPassword(ownerPassword, ownerValidationSalt, user, revision);
         byte[] owner = [.. ownerHash, .. ownerValidationSalt, .. ownerKeySalt];
-        byte[] ownerKey = HashPassword(ownerPassword, ownerKeySalt, user, 6);
+        byte[] ownerKey = HashPassword(ownerPassword, ownerKeySalt, user, revision);
         byte[] ownerEncryptedKey = EncryptKey(ownerKey, fileKey);
         int permissions = -4;
         SetPermission(3, options.AllowLowQualityPrinting);
@@ -150,21 +361,21 @@ internal sealed class PdfStandardSecurityHandler
         byte[] encryptedPermissions = EncryptEcb(fileKey, permissionBlock);
         PdfName standardFilter = Name("StdCF");
         var dictionary = new PdfDictionary([
-            Pair("Filter", Name("Standard")), Pair("V", new PdfInteger(5)),
-            Pair("Length", new PdfInteger(256)), Pair("R", new PdfInteger(6)),
+            Pair("Filter", Name("Standard")), Pair("V", new PdfInteger(version)),
+            Pair("Length", new PdfInteger(256)), Pair("R", new PdfInteger(revision)),
             Pair("O", Hex(owner)), Pair("U", Hex(user)), Pair("OE", Hex(ownerEncryptedKey)),
             Pair("UE", Hex(userEncryptedKey)), Pair("P", new PdfInteger(permissions)),
             Pair("Perms", Hex(encryptedPermissions)),
             Pair("EncryptMetadata", new PdfBoolean(options.EncryptMetadata)),
             Pair("CF", new PdfDictionary([new KeyValuePair<PdfName, PdfObject>(standardFilter,
-                new PdfDictionary([Pair("AuthEvent", Name("DocOpen")), Pair("CFM", Name("AESV3")),
+                new PdfDictionary([Pair("AuthEvent", Name("DocOpen")), Pair("CFM", Name(methodName)),
                     Pair("Length", new PdfInteger(32))]))])),
             Pair("StmF", standardFilter), Pair("StrF", standardFilter), Pair("EFF", standardFilter)
         ]);
-        return (new PdfStandardSecurityHandler(fileKey, CryptMethod.Aes256,
-            CryptMethod.Aes256, CryptMethod.Aes256, options.EncryptMetadata,
-            permissions, 6, PdfPasswordAuthenticationRole.Owner,
-            new Dictionary<string, CryptMethod> { ["StdCF"] = CryptMethod.Aes256 }), dictionary);
+        return (new PdfStandardSecurityHandler(fileKey, method,
+            method, method, options.EncryptMetadata,
+            permissions, revision, PdfPasswordAuthenticationRole.Owner,
+            new Dictionary<string, CryptMethod> { ["StdCF"] = method }), dictionary);
 
         static KeyValuePair<PdfName, PdfObject> Pair(string key, PdfObject value) =>
             new(Name(key), value);
@@ -183,8 +394,7 @@ internal sealed class PdfStandardSecurityHandler
         return value switch
         {
             PdfString text when _stringMethod != CryptMethod.Identity =>
-                new PdfString(DecryptBytes(
-                    text.Bytes.Span, _stringMethod, objectNumber, generation), text.Form),
+                DecryptString(text, objectNumber, generation),
             PdfArray array => new PdfArray(array.Select(item =>
                 Decrypt(item, objectNumber, generation, resolve))),
             PdfDictionary dictionary => TransformDictionary(
@@ -193,6 +403,17 @@ internal sealed class PdfStandardSecurityHandler
                 stream, objectNumber, generation, resolve),
             _ => value
         };
+    }
+
+    private PdfString DecryptString(PdfString text, int objectNumber, int generation)
+    {
+        if (_compatibilityRecovery && _stringMethod is CryptMethod.Aes128 or CryptMethod.Aes256
+            && text.Bytes.Length is 0 or 16)
+        {
+            RecoveredEmptyAesString = true;
+            return new PdfString([], text.Form);
+        }
+        return new PdfString(DecryptBytes(text.Bytes.Span, _stringMethod, objectNumber, generation), text.Form);
     }
 
     internal PdfObject Encrypt(
@@ -250,6 +471,17 @@ internal sealed class PdfStandardSecurityHandler
         CryptMethod method = ExplicitStreamMethod(stream.Dictionary, resolve)
             ?? (isEmbeddedFile ? _embeddedFileMethod : _streamMethod);
         ReadOnlySpan<byte> data = stream.EncodedData.Span;
+        if (_compatibilityRecovery && method == CryptMethod.Aes256 && data.Length == 16
+            && (_encryptMetadata || !isMetadata))
+            return new PdfStream(dictionary, []);
+        // Some writers leave XMP in the clear without declaring /EncryptMetadata false.
+        ReadOnlySpan<byte> unmarked = data.StartsWith("﻿"u8) ? data[3..] : data;
+        if (_compatibilityRecovery && isMetadata
+            && dictionary.TryGetValue(new PdfName("Subtype"u8), out PdfObject? subtype)
+            && ResolveStreamValue(subtype, resolve, "stream /Subtype") is PdfName subtypeName
+            && subtypeName.Equals(new PdfName("XML"u8))
+            && unmarked.TrimStart(" \t\r\n"u8).StartsWith("<?xpacket"u8))
+            return new PdfStream(dictionary, data);
         return new PdfStream(dictionary,
             method != CryptMethod.Identity && (_encryptMetadata || !isMetadata)
                 ? DecryptBytes(data, method, objectNumber, generation) : data);
@@ -362,9 +594,10 @@ internal sealed class PdfStandardSecurityHandler
         string password,
         ReadOnlySpan<byte> permanentIdentifier,
         long version,
-        long revision)
+        long revision,
+        bool compatibilityRecovery)
     {
-        if (permanentIdentifier.IsEmpty)
+        if (permanentIdentifier.IsEmpty && !compatibilityRecovery)
             throw new InvalidOperationException(
                 "Legacy Standard security requires a permanent document identifier.");
         long keyLengthBits = revision == 2
@@ -374,15 +607,20 @@ internal sealed class PdfStandardSecurityHandler
                     ? length.Value
                     : throw new InvalidOperationException(
                         "The encryption dictionary /Length value is not an integer.")
-                : 40;
+                : compatibilityRecovery
+                    && encryption.TryGetValue(Name("Wength"), out PdfObject? misspelledLength)
+                    && misspelledLength is PdfInteger recoveredLength
+                        ? recoveredLength.Value : 40;
         if (keyLengthBits is < 40 or > 128 || keyLengthBits % 8 != 0)
             throw new InvalidOperationException(
                 "Legacy Standard security requires a byte-aligned 40-bit through 128-bit key.");
         int keyLength = checked((int)(keyLengthBits / 8));
         byte[] owner = RequireBytes(encryption, "O", 32);
-        byte[] user = RequireBytes(encryption, "U", 32);
-        int permissions = checked((int)RequireInteger(encryption, "P"));
-        ValidatePermissionFlags(permissions, revision);
+        byte[] user = compatibilityRecovery && revision >= 3
+            ? RequireLegacyUserBytes(encryption) : RequireBytes(encryption, "U", 32);
+        int permissions = ReadPermissionFlags(encryption, compatibilityRecovery);
+        if (!compatibilityRecovery)
+            ValidatePermissionFlags(permissions, revision);
         bool encryptMetadata = ReadEncryptMetadata(encryption);
         byte[] supplied = PadLegacyPassword(password);
         byte[] recoveredUserPassword = RecoverLegacyUserPassword(
@@ -415,7 +653,7 @@ internal sealed class PdfStandardSecurityHandler
         return new PdfStandardSecurityHandler(
             fileKey, stringMethod, streamMethod, embeddedFileMethod, encryptMetadata,
             permissions, revision, authenticationRole,
-            version == 4 ? ReadCryptFilters(encryption, null) : null);
+            version == 4 ? ReadCryptFilters(encryption, null) : null, compatibilityRecovery);
     }
 
     private static byte[]? TryLegacyUserPassword(
@@ -595,10 +833,19 @@ internal sealed class PdfStandardSecurityHandler
         string value;
         if (normalize)
         {
-            string mapped = MapSaslPrep(password);
+                string mapped = MapSaslPrep(password);
             PdfSaslPrepTables.ValidateAssigned(mapped);
             try
             {
+                    // PDF's SASLprep uses Unicode 3.2, before the five canonical CJK
+                    // corrections in Unicode 4.0. Preserve those original mappings before
+                    // delegating the rest of NFKC to the platform normalizer.
+                    // https://www.unicode.org/versions/corrigendum4.html
+                    mapped = mapped.Replace("\U0002F868", "\U0002136A", StringComparison.Ordinal)
+                        .Replace("\U0002F874", "\u5F33", StringComparison.Ordinal)
+                        .Replace("\U0002F91F", "\u43AB", StringComparison.Ordinal)
+                        .Replace("\U0002F95F", "\u7AAE", StringComparison.Ordinal)
+                        .Replace("\U0002F9BF", "\u4D57", StringComparison.Ordinal);
                 value = mapped.Normalize(NormalizationForm.FormKC);
             }
             catch (ArgumentException exception)
@@ -729,6 +976,7 @@ internal sealed class PdfStandardSecurityHandler
             CryptMethod.Aes128 => DecryptAes(
                 encrypted, ObjectKey(objectNumber, generation, aes: true)),
             CryptMethod.Aes256 => DecryptAes(encrypted, _fileKey),
+            CryptMethod.Aes256Gcm => DecryptAesGcm(encrypted, _fileKey),
             _ => encrypted.ToArray()
         };
 
@@ -740,6 +988,7 @@ internal sealed class PdfStandardSecurityHandler
             CryptMethod.Aes128 => EncryptAes(
                 cleartext, ObjectKey(objectNumber, generation, aes: true)),
             CryptMethod.Aes256 => EncryptAes(cleartext, _fileKey),
+            CryptMethod.Aes256Gcm => EncryptAesGcm(cleartext, _fileKey),
             _ => cleartext.ToArray()
         };
 
@@ -761,7 +1010,7 @@ internal sealed class PdfStandardSecurityHandler
     private static byte[] DecryptAes(ReadOnlySpan<byte> encrypted, byte[] key)
     {
         if (encrypted.Length < 32 || encrypted.Length % 16 != 0)
-            throw new CryptographicException("An AES-256 encrypted PDF value has an invalid length.");
+            throw new CryptographicException("An AES encrypted PDF value has an invalid length.");
         using Aes aes = Aes.Create();
         aes.KeySize = key.Length * 8;
         aes.BlockSize = 128;
@@ -782,6 +1031,33 @@ internal sealed class PdfStandardSecurityHandler
         aes.Key = key;
         byte[] encrypted = aes.EncryptCbc(cleartext, iv, PaddingMode.PKCS7);
         return [.. iv, .. encrypted];
+    }
+
+    private static byte[] DecryptAesGcm(ReadOnlySpan<byte> encrypted, byte[] key)
+    {
+        const int nonceLength = 12;
+        const int tagLength = 16;
+        if (encrypted.Length < nonceLength + tagLength)
+            throw new CryptographicException(
+                "An AES-GCM encrypted PDF value has an invalid length.");
+        int ciphertextLength = encrypted.Length - nonceLength - tagLength;
+        byte[] cleartext = new byte[ciphertextLength];
+        using var aes = new AesGcm(key, tagLength);
+        aes.Decrypt(encrypted[..nonceLength],
+            encrypted.Slice(nonceLength, ciphertextLength), encrypted[^tagLength..], cleartext);
+        return cleartext;
+    }
+
+    private static byte[] EncryptAesGcm(ReadOnlySpan<byte> cleartext, byte[] key)
+    {
+        const int nonceLength = 12;
+        const int tagLength = 16;
+        byte[] nonce = RandomNumberGenerator.GetBytes(nonceLength);
+        byte[] ciphertext = new byte[cleartext.Length];
+        byte[] tag = new byte[tagLength];
+        using var aes = new AesGcm(key, tagLength);
+        aes.Encrypt(nonce, cleartext, ciphertext, tag);
+        return [.. nonce, .. ciphertext, .. tag];
     }
 
     private static CryptMethod ReadModernCryptFilter(
@@ -842,8 +1118,9 @@ internal sealed class PdfStandardSecurityHandler
             bool validLength = methodName switch
             {
                 "V2" => length.Value is >= 5 and <= 16,
-                "AESV2" => length.Value == 16,
-                "AESV3" => length.Value == 32,
+                "AESV2" => length.Value is 16 or 128,
+                "AESV3" => length.Value is 32 or 256,
+                "AESV4" => length.Value is 32 or 256,
                 "None" => length.Value >= 0,
                 _ => true
             };
@@ -861,6 +1138,7 @@ internal sealed class PdfStandardSecurityHandler
             "V2" => CryptMethod.Rc4,
             "AESV2" => CryptMethod.Aes128,
             "AESV3" => CryptMethod.Aes256,
+            "AESV4" => CryptMethod.Aes256Gcm,
             "None" => CryptMethod.Identity,
             _ => throw new NotSupportedException(
                 $"Encryption crypt filter method /{methodName} is not supported.")
@@ -893,13 +1171,26 @@ internal sealed class PdfStandardSecurityHandler
         return output;
     }
 
-    private static byte[] RequireBytes(PdfDictionary dictionary, string key, int length)
+    private static byte[] RequireBytes(
+        PdfDictionary dictionary, string key, int length, bool allowTrailingBytes = false)
     {
         if (!dictionary.TryGetValue(Name(key), out PdfObject? value)
-            || value is not PdfString text || text.Bytes.Length != length)
+            || value is not PdfString text
+            || (allowTrailingBytes ? text.Bytes.Length < length : text.Bytes.Length != length))
             throw new InvalidOperationException(
                 $"The encryption dictionary /{key} value is not a {length}-byte string.");
-        return text.Bytes.ToArray();
+        return text.Bytes[..length].ToArray();
+    }
+
+    private static byte[] RequireLegacyUserBytes(PdfDictionary encryption)
+    {
+        if (!encryption.TryGetValue(Name("U"), out PdfObject? value)
+            || value is not PdfString text || text.Bytes.Length is < 16 or > 32)
+            throw new InvalidOperationException(
+                "The encryption dictionary /U value is not a 16-byte through 32-byte string.");
+        byte[] user = new byte[32];
+        text.Bytes.Span.CopyTo(user);
+        return user;
     }
 
     private static bool ReadEncryptMetadata(PdfDictionary encryption)
@@ -930,12 +1221,42 @@ internal sealed class PdfStandardSecurityHandler
         return integer.Value;
     }
 
+    /// <summary>Reads the permissions an encryption dictionary declares. They are stored in the clear,
+    /// so no password is needed. Returns null for any handler but the Standard one.</summary>
+    internal static PdfDocumentPermissions? ReadDeclaredPermissions(PdfDictionary encryption, bool compatibilityRecovery)
+    {
+        ArgumentNullException.ThrowIfNull(encryption);
+        if (!encryption.TryGetValue(Name("Filter"), out PdfObject? filter)
+            || filter is not PdfName { } name || name.ValueAsLatin1() != "Standard")
+            return null;
+        return PdfDocumentPermissions.FromFlags(
+            ReadPermissionFlags(encryption, compatibilityRecovery), RequireInteger(encryption, "R"));
+    }
+
+    private static int ReadPermissionFlags(
+        PdfDictionary encryption, bool compatibilityRecovery)
+    {
+        long value = RequireInteger(encryption, "P");
+        if (compatibilityRecovery && value is > int.MaxValue and <= uint.MaxValue)
+            return unchecked((int)(uint)value);
+        return checked((int)value);
+    }
+
     private static void RequireName(PdfDictionary dictionary, string key, string expected)
     {
         if (!dictionary.TryGetValue(Name(key), out PdfObject? value)
             || value is not PdfName name || name.ValueAsLatin1() != expected)
             throw new InvalidOperationException(
                 $"The encryption dictionary /{key} value is not /{expected}.");
+    }
+
+    private static string RequireNameValue(PdfDictionary dictionary, string key)
+    {
+        if (!dictionary.TryGetValue(Name(key), out PdfObject? value)
+            || value is not PdfName name)
+            throw new InvalidOperationException(
+                $"The encryption dictionary /{key} value is not a name.");
+        return name.ValueAsLatin1();
     }
 
     private static PdfName Name(string value) => new(Encoding.ASCII.GetBytes(value));
@@ -945,6 +1266,7 @@ internal sealed class PdfStandardSecurityHandler
         Identity,
         Rc4,
         Aes128,
-        Aes256
+        Aes256,
+        Aes256Gcm
     }
 }

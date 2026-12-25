@@ -34,12 +34,32 @@ public sealed partial class PdfDocumentBuilder
     private PdfA4Flavor _pdfA4Flavor;
     private bool _pdfUa2Conformance;
     private PdfPasswordEncryptionOptions? _encryption;
+    private PdfCertificateEncryptionOptions? _certificateEncryption;
     private PdfPageLayout? _pageLayout;
     private PdfPageMode? _pageMode;
     private PdfViewerPreferences? _viewerPreferences;
     private OpenActionDefinition? _openAction;
     private readonly List<TextNoteDefinition> _textNotes = [];
     private readonly List<TextMarkupDefinition> _textMarkups = [];
+    // Page content compressed as it was added, identified by array identity; written with /FlateDecode.
+    private readonly HashSet<byte[]> _flatePageContent = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// When set, the content of pages added from then on is stored Flate-compressed. Book conversions set it:
+    /// their pages are mostly text operators, which compress many times over.
+    /// </summary>
+    internal bool CompressPageContent { get; set; }
+
+    private byte[] PageContent(byte[] content)
+    {
+        if (!CompressPageContent || content.Length == 0) return content;
+        using var compressed = new MemoryStream(content.Length / 4 + 64);
+        using (var zlib = new System.IO.Compression.ZLibStream(compressed, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+            zlib.Write(content);
+        byte[] stored = compressed.ToArray();
+        _flatePageContent.Add(stored);
+        return stored;
+    }
 
     /// <summary>Initializes a document using PDF 2.0 or the specified defined PDF version.</summary>
     public PdfDocumentBuilder(PdfVersion? version = null)
@@ -57,6 +77,9 @@ public sealed partial class PdfDocumentBuilder
     public int PageCount => _pages.Count;
     /// <summary>Gets the descriptive metadata that will be written to the document.</summary>
     public PdfDocumentMetadata? Metadata { get; private set; }
+    // Whether embedded TrueType subsets leave out their hinting instructions, for documents
+    // whose text matters more for its size than for its fit to a low-resolution pixel grid.
+    internal bool OmitFontHinting { get; set; }
 
     /// <summary>Sets the document information, language, and descriptive XMP values.</summary>
     public PdfDocumentBuilder SetMetadata(PdfDocumentMetadata metadata)
@@ -73,7 +96,25 @@ public sealed partial class PdfDocumentBuilder
     /// <summary>Protects the authored document with Standard Security password encryption.</summary>
     public PdfDocumentBuilder SetPasswordEncryption(PdfPasswordEncryptionOptions options)
     {
-        _encryption = options ?? throw new ArgumentNullException(nameof(options));
+        if (_certificateEncryption is not null)
+            throw new InvalidOperationException(
+                "Password and certificate encryption cannot both be configured.");
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.Algorithm == PdfPasswordEncryptionAlgorithm.Aes256Gcm
+            && Version.CompareTo(PdfVersion.Pdf20) < 0)
+            throw new ArgumentException(
+                "AES-GCM password encryption requires PDF 2.0.", nameof(options));
+        _encryption = options;
+        return this;
+    }
+
+    /// <summary>Protects the authored document for certificate recipients.</summary>
+    public PdfDocumentBuilder SetCertificateEncryption(PdfCertificateEncryptionOptions options)
+    {
+        if (_encryption is not null)
+            throw new InvalidOperationException(
+                "Password and certificate encryption cannot both be configured.");
+        _certificateEncryption = options ?? throw new ArgumentNullException(nameof(options));
         return this;
     }
 
@@ -160,9 +201,10 @@ public sealed partial class PdfDocumentBuilder
         ValidateDimension(width, nameof(width));
         ValidateDimension(height, nameof(height));
         EnsurePageCapacity();
-        _pages.Add(new PageDefinition(width, height, content.ToArray(),
+        _pages.Add(new PageDefinition(width, height, PageContent(content.ToArray()),
             new Dictionary<PdfStandardFont, PdfName>(), [],
             new Dictionary<PdfImage, PdfName>(),
+            new Dictionary<PdfImageAsset, PdfName>(),
             new Dictionary<PdfOptionalContentGroup, PdfName>(),
             new Dictionary<PdfGraphicsState, PdfName>(),
             new Dictionary<PdfShading, PdfName>(),
@@ -187,10 +229,11 @@ public sealed partial class PdfDocumentBuilder
         _pages.Add(new PageDefinition(
             width,
             height,
-            content.Build(),
+            PageContent(content.Build()),
             content.FontResources.ToDictionary(entry => entry.Key, entry => entry.Value),
             [.. content.EmbeddedFontResources],
             content.ImageResources.ToDictionary(entry => entry.Key, entry => entry.Value),
+            content.AssetResources.ToDictionary(entry => entry.Key, entry => entry.Value),
             content.OptionalContentResources.ToDictionary(entry => entry.Key, entry => entry.Value),
             content.GraphicsStateResources.ToDictionary(entry => entry.Key, entry => entry.Value),
             content.ShadingResources.ToDictionary(entry => entry.Key, entry => entry.Value),
@@ -497,6 +540,17 @@ public sealed partial class PdfDocumentBuilder
         return this;
     }
 
+    /// <summary>Adds a hierarchical bookmark heading without a destination.</summary>
+    public PdfDocumentBuilder AddBookmarkHeading(
+        string title, int level = 0, PdfBookmarkOptions? options = null)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            throw new ArgumentException("A bookmark title cannot be empty.", nameof(title));
+        ValidateBookmarkLevel(level);
+        _bookmarks.Add(new BookmarkDefinition(title, null, null, level, options ?? new PdfBookmarkOptions()));
+        return this;
+    }
+
     /// <summary>Adds a hierarchical bookmark targeting a previously defined named destination.</summary>
     public PdfDocumentBuilder AddNamedDestinationBookmark(
         string title, string destinationName, int level = 0,
@@ -597,13 +651,15 @@ public sealed partial class PdfDocumentBuilder
         string mimeType = "application/octet-stream",
         string? description = null,
         PdfAssociatedFileRelationship relationship = PdfAssociatedFileRelationship.Data,
-        DateTimeOffset? modificationDate = null)
+        DateTimeOffset? modificationDate = null,
+        DateTimeOffset? creationDate = null)
     {
         PdfAttachmentFactory.Validate(fileName, mimeType, relationship);
         if (_attachments.Any(item => string.Equals(item.FileName, fileName, StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Attachment file names must be unique.", nameof(fileName));
         _attachments.Add(new AttachmentDefinition(
-            fileName, data.ToArray(), mimeType, description, relationship, modificationDate));
+            fileName, data.ToArray(), mimeType, description, relationship,
+            modificationDate, creationDate));
         return this;
     }
 
@@ -1485,7 +1541,7 @@ public sealed partial class PdfDocumentBuilder
                 "Attachments page mode requires PDF 1.6 or later.");
         if (_viewerPreferences is not null)
             RequireVersion(_viewerPreferences.MinimumVersion(), "viewer preferences");
-        if (pdfA4 && _encryption is not null)
+        if (pdfA4 && (_encryption is not null || _certificateEncryption is not null))
             throw new InvalidOperationException("PDF/A documents cannot be encrypted.");
         var forms = new List<PdfFormXObject>();
         var patterns = new List<PdfTilingPattern>();
@@ -1516,6 +1572,12 @@ public sealed partial class PdfDocumentBuilder
         foreach (PdfGraphicsState state in _pages.SelectMany(page => page.GraphicsStates.Keys))
             AddGraphicsState(state);
         if (Metadata is not null) RequireVersion(new PdfVersion(1, 4), "XMP metadata");
+        PdfImageAsset[] assets = [.. _pages.SelectMany(page => page.Assets.Keys)
+            .Concat(forms.SelectMany(form => form.Assets.Keys))
+            .Concat(patterns.SelectMany(pattern => pattern.Assets.Keys)).Distinct()];
+        var assetWriter = new PdfImageAssetGraphWriter();
+        foreach (var asset in assets)
+            RequireVersion(assetWriter.MinimumVersion(asset), "detached image resources");
         if (_outputIntent is not null) RequireVersion(new PdfVersion(1, 4), "output intents");
         if (_structureElements.Count > 0) RequireVersion(new PdfVersion(1, 3), "structure trees");
         if (_pages.Any(page => page.UserUnit != 1))
@@ -1542,6 +1604,8 @@ public sealed partial class PdfDocumentBuilder
             RequireVersion(PdfVersion.Pdf20, "associated files");
         if (_encryption is not null)
             RequireVersion(PdfVersion.Pdf20, "revision-6 AES-256 encryption");
+        if (_certificateEncryption is not null)
+            RequireVersion(PdfVersion.Pdf20, "AES-256 certificate encryption");
         if (_textFields.Count > 0 || _checkBoxes.Count > 0 || _radioGroups.Count > 0
             || _choiceFields.Count > 0 || _pushButtons.Count > 0
             || _signatureFields.Count > 0)
@@ -1618,6 +1682,8 @@ public sealed partial class PdfDocumentBuilder
             }).Where(image => image is not null).Cast<PdfImage>());
         if (authoredImages.Any(HasImageSoftMask))
             RequireVersion(new PdfVersion(1, 4), "image soft masks");
+        if (authoredImages.Any(image => image.CalibratedGray is not null))
+            RequireVersion(new PdfVersion(1, 2), "calibrated grayscale Flate images");
         if (_pdfUa2Conformance && (Metadata is null
             || string.IsNullOrWhiteSpace(Metadata.Title)
             || string.IsNullOrWhiteSpace(Metadata.Language)))
@@ -1625,6 +1691,10 @@ public sealed partial class PdfDocumentBuilder
                 "PDF/UA-2 authoring requires document metadata with a title and language.");
         if (_pdfUa2Conformance && _encryption is not null
             && !_encryption.AllowAccessibilityExtraction)
+            throw new InvalidOperationException(
+                "PDF/UA-2 encryption must permit accessibility extraction.");
+        if (_pdfUa2Conformance && _certificateEncryption is not null
+            && !_certificateEncryption.AllowAccessibilityExtraction)
             throw new InvalidOperationException(
                 "PDF/UA-2 encryption must permit accessibility extraction.");
         if (_pdfUa2Conformance && _pages.Any(page =>
@@ -1958,31 +2028,50 @@ public sealed partial class PdfDocumentBuilder
             requestedStandardFonts = requestedStandardFonts.Append(PdfStandardFont.Helvetica);
         foreach (PdfStandardFont font in requestedStandardFonts.Distinct().Order())
             fontNumbers.Add(font, nextObjectNumber++);
+        // Every use of a font whose character codes agree shares one embedded subset holding
+        // the union of their glyphs, so a font used on many pages is embedded once.
         var embeddedFontUsageGroups = new List<List<EmbeddedFontUsage>>();
+        var embeddedFontMappings = new List<SortedDictionary<ushort, EmbeddedCharacterMapping>>();
         foreach (EmbeddedFontUsage usage in
             _pages.SelectMany(page => page.EmbeddedFonts)
                 .Concat(forms.SelectMany(form => form.EmbeddedFonts))
                 .Concat(patterns.SelectMany(pattern => pattern.EmbeddedFonts))
                 .Concat(formFontUsages))
         {
-            List<EmbeddedFontUsage>? compatible = embeddedFontUsageGroups.FirstOrDefault(group =>
+            int compatible = embeddedFontUsageGroups.FindIndex(group =>
                 ReferenceEquals(group[0].Font, usage.Font)
-                && EmbeddedMappingsEqual(group[0].Mappings, usage.Mappings));
-            if (compatible is null)
+                && EmbeddedMappingsCompatible(
+                    embeddedFontMappings[embeddedFontUsageGroups.IndexOf(group)], usage.Mappings));
+            if (compatible < 0)
+            {
                 embeddedFontUsageGroups.Add([usage]);
+                embeddedFontMappings.Add(new SortedDictionary<ushort, EmbeddedCharacterMapping>(
+                    usage.Mappings.ToDictionary(entry => entry.Key, entry => entry.Value)));
+            }
             else
-                compatible.Add(usage);
+            {
+                embeddedFontUsageGroups[compatible].Add(usage);
+                foreach ((ushort code, EmbeddedCharacterMapping mapping) in usage.Mappings)
+                    embeddedFontMappings[compatible][code] = mapping;
+            }
         }
         var embeddedFonts = new List<AllocatedEmbeddedFont>();
-        foreach (List<EmbeddedFontUsage> usages in embeddedFontUsageGroups)
+        for (int group = 0; group < embeddedFontUsageGroups.Count; group++)
         {
-            EmbeddedFontUsage usage = usages[0];
+            List<EmbeddedFontUsage> usages = embeddedFontUsageGroups[group];
             embeddedFonts.Add(new AllocatedEmbeddedFont(
-                usages, usage.Mappings,
+                usages, embeddedFontMappings[group],
                 nextObjectNumber++, nextObjectNumber++, nextObjectNumber++,
                 nextObjectNumber++, nextObjectNumber++, nextObjectNumber++));
         }
         var imageNumbers = new Dictionary<PdfImage, int>();
+        var assetReferences = new Dictionary<PdfImageAsset, PdfIndirectReference>();
+        var assetObjects = new List<PdfIndirectObject>();
+        foreach (var asset in assets)
+            assetReferences.Add(asset, assetWriter.Write(asset,
+                () => new PdfIndirectReference(nextObjectNumber++, 0),
+                (reference, value) => assetObjects.Add(new PdfIndirectObject(
+                    reference.ObjectNumber, reference.Generation, value, 0))));
         foreach (PdfImage image in _pages.SelectMany(page => page.Images.Keys)
             .Concat(forms.SelectMany(form => form.Images.Keys))
             .Concat(patterns.SelectMany(pattern => pattern.Images.Keys))
@@ -2401,13 +2490,14 @@ public sealed partial class PdfDocumentBuilder
                     ("Title", UnicodeString(bookmark.Title)),
                     ("Parent", parents[index].HasValue
                         ? new PdfIndirectReference(bookmarkNumbers[parents[index]!.Value], 0)
-                        : new PdfIndirectReference(outlinesNumber.Value, 0)),
-                    ("Dest", bookmark.NamedDestination is not null
+                        : new PdfIndirectReference(outlinesNumber.Value, 0))
+                };
+                if (bookmark.NamedDestination is not null || bookmark.PageIndex.HasValue)
+                    entries.Add(("Dest", bookmark.NamedDestination is not null
                         ? UnicodeString(bookmark.NamedDestination)
                         : DestinationArray(
                             DestinationReference(bookmark.PageIndex!.Value),
-                            bookmark.Options.Destination))
-                };
+                            bookmark.Options.Destination)));
                 if (bookmark.Options.Color.HasValue)
                     entries.Add(("C", ColorArray(bookmark.Options.Color.Value)));
                 if (bookmark.Options.Style != PdfBookmarkStyle.Regular)
@@ -2660,11 +2750,25 @@ public sealed partial class PdfDocumentBuilder
             AddOutputIntentObjects(
                 objects, _outputIntent, iccProfileNumber!.Value, outputIntentNumber!.Value);
         foreach (PdfOptionalContentGroup group in optionalContentGroups)
-            objects.Add(new PdfIndirectObject(optionalContentNumbers[group], 0,
-                Dictionary(
+        {
+            var groupEntries = new List<(string Name, PdfObject Value)>
+            {
                     ("Type", Name("OCG")),
                     ("Name", UnicodeString(group.Name)),
-                    ("Intent", new PdfArray([Name("View"), Name("Design")]))), 0));
+                    ("Intent", new PdfArray([Name("View"), Name("Design")]))
+            };
+            var usageEntries = new List<(string Name, PdfObject Value)>();
+            if (group.VisibleWhenPrinting.HasValue)
+                usageEntries.Add(("Print", Dictionary(("PrintState",
+                    Name(group.VisibleWhenPrinting.Value ? "ON" : "OFF")))));
+            if (group.VisibleWhenExporting.HasValue)
+                usageEntries.Add(("Export", Dictionary(("ExportState",
+                    Name(group.VisibleWhenExporting.Value ? "ON" : "OFF")))));
+            if (usageEntries.Count > 0)
+                groupEntries.Add(("Usage", Dictionary([.. usageEntries])));
+            objects.Add(new PdfIndirectObject(optionalContentNumbers[group], 0,
+                Dictionary([.. groupEntries]), 0));
+        }
         foreach (PdfGraphicsState state in graphicsStates)
         {
             var entries = new List<(string Name, PdfObject Value)>
@@ -2740,11 +2844,12 @@ public sealed partial class PdfDocumentBuilder
         foreach ((PdfStandardFont font, int number) in fontNumbers.OrderBy(entry => entry.Value))
             objects.Add(new PdfIndirectObject(number, 0, StandardFontDictionary(font), 0));
         foreach (AllocatedEmbeddedFont font in embeddedFonts)
-            AddEmbeddedFontObjects(objects, font);
+            AddEmbeddedFontObjects(objects, font, !OmitFontHinting);
         foreach ((PdfImage image, int number) in imageNumbers.OrderBy(entry => entry.Value))
             objects.Add(new PdfIndirectObject(number, 0,
                 PdfImageXObjectFactory.Create(image, image.SoftMask is null ? null
                     : new PdfIndirectReference(imageNumbers[image.SoftMask], 0)), 0));
+        objects.AddRange(assetObjects);
         foreach (PdfFormXObject form in forms)
         {
             var entries = new List<(string Name, PdfObject Value)>
@@ -2756,12 +2861,12 @@ public sealed partial class PdfDocumentBuilder
                     new PdfInteger(0), new PdfInteger(0),
                     Number(form.Width), Number(form.Height)])),
                 ("Resources", ResourceDictionary(
-                    form.Fonts, form.EmbeddedFonts, form.Images,
+                    form.Fonts, form.EmbeddedFonts, form.Images, form.Assets,
                     form.OptionalContentGroups, form.GraphicsStates,
                     form.Shadings, form.Forms, form.Patterns, form.IccColorSpaces,
                     form.SpotColors, form.LabColorSpaces, form.IndexedColorSpaces,
                     form.CalibratedColorSpaces,
-                    fontNumbers, embeddedFonts, imageNumbers,
+                    fontNumbers, embeddedFonts, imageNumbers, assetReferences,
                     optionalContentNumbers, graphicsStateNumbers,
                     shadingNumbers, formNumbers, patternNumbers, iccProfileNumbers))
             };
@@ -2798,12 +2903,12 @@ public sealed partial class PdfDocumentBuilder
                         Number(pattern.Matrix.C), Number(pattern.Matrix.D),
                         Number(pattern.Matrix.E), Number(pattern.Matrix.F)])),
                     ("Resources", ResourceDictionary(
-                        pattern.Fonts, pattern.EmbeddedFonts, pattern.Images,
+                        pattern.Fonts, pattern.EmbeddedFonts, pattern.Images, pattern.Assets,
                         pattern.OptionalContentGroups, pattern.GraphicsStates,
                         pattern.Shadings, pattern.Forms, pattern.Patterns,
                         pattern.IccColorSpaces, pattern.SpotColors, pattern.LabColorSpaces,
                         pattern.IndexedColorSpaces, pattern.CalibratedColorSpaces,
-                        fontNumbers, embeddedFonts, imageNumbers,
+                        fontNumbers, embeddedFonts, imageNumbers, assetReferences,
                         optionalContentNumbers, graphicsStateNumbers,
                         shadingNumbers, formNumbers, patternNumbers, iccProfileNumbers))), pattern.Content), 0));
         }
@@ -2811,13 +2916,14 @@ public sealed partial class PdfDocumentBuilder
         {
             PdfDictionary resources = ResourceDictionary(
                 allocatedPage.Definition.Fonts, allocatedPage.Definition.EmbeddedFonts,
-                allocatedPage.Definition.Images, allocatedPage.Definition.OptionalContentGroups,
+                allocatedPage.Definition.Images, allocatedPage.Definition.Assets,
+                allocatedPage.Definition.OptionalContentGroups,
                 allocatedPage.Definition.GraphicsStates, allocatedPage.Definition.Shadings,
                 allocatedPage.Definition.Forms, allocatedPage.Definition.Patterns,
                 allocatedPage.Definition.IccColorSpaces, allocatedPage.Definition.SpotColors,
                 allocatedPage.Definition.LabColorSpaces, allocatedPage.Definition.IndexedColorSpaces,
                 allocatedPage.Definition.CalibratedColorSpaces,
-                fontNumbers, embeddedFonts, imageNumbers, optionalContentNumbers,
+                fontNumbers, embeddedFonts, imageNumbers, assetReferences, optionalContentNumbers,
                 graphicsStateNumbers, shadingNumbers, formNumbers, patternNumbers,
                 iccProfileNumbers);
             var entries = new List<(string Name, PdfObject Value)>
@@ -2864,7 +2970,8 @@ public sealed partial class PdfDocumentBuilder
                 objects.Add(new PdfIndirectObject(
                     allocatedPage.ContentNumber.Value,
                     0,
-                    new PdfStream(Dictionary(), allocatedPage.Definition.Content),
+                    PdfStream.FromOwnedData(_flatePageContent.Contains(allocatedPage.Definition.Content)
+                        ? Dictionary(("Filter", Name("FlateDecode"))) : Dictionary(), allocatedPage.Definition.Content),
                     0));
             }
             for (int index = 0; index < allocatedPage.Definition.Links.Count; index++)
@@ -2952,12 +3059,20 @@ public sealed partial class PdfDocumentBuilder
         if (_encryption is not null)
         {
             (security, PdfDictionary encryptionDictionary) =
-                PdfStandardSecurityHandler.CreateRevision6(_encryption);
+                PdfStandardSecurityHandler.CreateModernPassword(_encryption);
             encryptionNumber = checked(objects.Max(item => item.ObjectNumber) + 1);
             objects.Add(new PdfIndirectObject(
                 encryptionNumber.Value, 0, encryptionDictionary, 0));
         }
-        using var output = new MemoryStream();
+        else if (_certificateEncryption is not null)
+        {
+            (security, PdfDictionary encryptionDictionary) =
+                PdfStandardSecurityHandler.CreateCertificate(_certificateEncryption);
+            encryptionNumber = checked(objects.Max(item => item.ObjectNumber) + 1);
+            objects.Add(new PdfIndirectObject(
+                encryptionNumber.Value, 0, encryptionDictionary, 0));
+        }
+        using var output = new PdfSegmentedBuffer();
         WriteAscii(output, $"%PDF-{Version}\n");
         output.Write([(byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n']);
         var offsets = new List<(int Number, int Offset)>(objects.Count);
@@ -2994,7 +3109,7 @@ public sealed partial class PdfDocumentBuilder
         output.Write("\nstartxref\n"u8);
         WriteAscii(output, xrefOffset.ToString(CultureInfo.InvariantCulture));
         output.Write("\n%%EOF\n"u8);
-        return output.ToArray();
+        return output.ToArrayAndRelease();
     }
 
     private static PdfObject Number(double value) =>
@@ -3039,7 +3154,8 @@ public sealed partial class PdfDocumentBuilder
         AttachmentDefinition attachment = allocated.Definition;
         objects.Add(new PdfIndirectObject(allocated.EmbeddedFileNumber, 0,
             PdfAttachmentFactory.EmbeddedFile(
-                attachment.Data, attachment.MimeType, attachment.ModificationDate), 0));
+                attachment.Data, attachment.MimeType, attachment.ModificationDate,
+                attachment.CreationDate), 0));
         objects.Add(new PdfIndirectObject(allocated.FileSpecificationNumber, 0,
             PdfAttachmentFactory.FileSpecification(
                 attachment.FileName, attachment.Description,
@@ -3118,7 +3234,7 @@ public sealed partial class PdfDocumentBuilder
                     Number(field.X), Number(field.Y),
                     Number(field.X + field.Width), Number(field.Y + field.Height)])),
                 ("P", new PdfIndirectReference(pageNumber, 0)),
-                ("F", new PdfInteger(4)),
+                ("F", new PdfInteger(FormWidgetFlags(field.Options.Visibility))),
                 ("DA", defaultAppearance),
                 ("MK", FormFieldAppearanceCharacteristics(field.AppearanceStyle)),
                 ("BS", FormFieldBorderDictionary(field.AppearanceStyle)),
@@ -3190,7 +3306,7 @@ public sealed partial class PdfDocumentBuilder
                     Number(field.X), Number(field.Y),
                     Number(field.X + field.Width), Number(field.Y + field.Height)])),
                 ("P", new PdfIndirectReference(pages[field.PageIndex].PageNumber, 0)),
-                ("F", new PdfInteger(4)),
+                ("F", new PdfInteger(FormWidgetFlags(field.Options.Visibility))),
                 ("MK", CheckBoxAppearanceCharacteristics(field)),
                 ("BS", FormFieldBorderDictionary(field.AppearanceStyle)),
                 ("AP", Dictionary(("N", new PdfDictionary([
@@ -3358,7 +3474,7 @@ public sealed partial class PdfDocumentBuilder
                         Number(option.X), Number(option.Y),
                         Number(option.X + option.Width), Number(option.Y + option.Height)])),
                     ("P", new PdfIndirectReference(pages[option.PageIndex].PageNumber, 0)),
-                    ("F", new PdfInteger(4)),
+                    ("F", new PdfInteger(FormWidgetFlags(group.FieldOptions.Visibility))),
                     ("AS", appearanceState),
                     ("MK", FormFieldAppearanceCharacteristics(style)),
                     ("BS", FormFieldBorderDictionary(style)),
@@ -3476,7 +3592,7 @@ public sealed partial class PdfDocumentBuilder
                     Number(field.X), Number(field.Y),
                     Number(field.X + field.Width), Number(field.Y + field.Height)])),
                 ("P", new PdfIndirectReference(pages[field.PageIndex].PageNumber, 0)),
-                ("F", new PdfInteger(4)),
+                ("F", new PdfInteger(FormWidgetFlags(field.FieldOptions.Visibility))),
                 ("DA", Latin1String(
                     $"{NameToken(fontResource)} {FormatNumber(field.FontSize)} Tf " +
                     $"{ColorOperands(field.ChoiceOptions.AppearanceStyle!.TextColor)} rg")),
@@ -3598,10 +3714,28 @@ public sealed partial class PdfDocumentBuilder
                 $"{FormatNumber(x)} {FormatNumber(baseline)} Td\n");
             WriteShownText(output, line, field.EmbeddedFont, fontUsage);
             output.Write("ET\n"u8);
+            WriteTextDecorations(output, field.AppearanceStyle, x, baseline,
+                MeasureTextFieldText(field, line), field.FontSize);
             baseline -= leading;
         }
         output.Write("Q\n"u8);
         return output.ToArray();
+    }
+
+    // Underline and strikethrough drawn the way the application burns them into text it places: a rule in
+    // the text color, a sixteenth of the size thick (half a point at least), 0.12 em under the baseline or
+    // 0.3 em above it, as long as the text it marks.
+    private static void WriteTextDecorations(Stream output, PdfFormFieldAppearanceStyle style,
+        double x, double baseline, double width, double fontSize)
+    {
+        if ((!style.Underline && !style.StrikeThrough) || width <= 0) return;
+        WriteAscii(output,
+            $"{ColorOperands(style.TextColor)} RG\n{FormatNumber(Math.Max(0.5, fontSize / 16))} w\n");
+        if (style.Underline) Rule(baseline - fontSize * 0.12);
+        if (style.StrikeThrough) Rule(baseline + fontSize * 0.3);
+
+        void Rule(double y) => WriteAscii(output,
+            $"{FormatNumber(x)} {FormatNumber(y)} m\n{FormatNumber(x + width)} {FormatNumber(y)} l\nS\n");
     }
 
     private static string TextFieldAppearanceValue(TextFieldDefinition field) =>
@@ -3616,13 +3750,17 @@ public sealed partial class PdfDocumentBuilder
         using var output = new MemoryStream();
         WriteFormFieldBackgroundAndBorder(
             output, field.Width, field.Height, field.AppearanceStyle, clip: false);
+        double x = TextFieldTextX(field, value);
+        double baseline = Math.Max(1, (field.Height - field.FontSize) / 2);
         WriteAscii(output,
             $"BT\n{NameToken(fontResource)} {FormatNumber(field.FontSize)} Tf\n" +
             $"{ColorOperands(field.AppearanceStyle.TextColor)} rg\n" +
-            $"{FormatNumber(TextFieldTextX(field, value))} " +
-            $"{FormatNumber(Math.Max(1, (field.Height - field.FontSize) / 2))} Td\n");
+            $"{FormatNumber(x)} {FormatNumber(baseline)} Td\n");
         WriteShownText(output, value, field.EmbeddedFont, fontUsage);
-        output.Write("ET\nQ\n"u8);
+        output.Write("ET\n"u8);
+        WriteTextDecorations(output, field.AppearanceStyle, x, baseline,
+            MeasureTextFieldText(field, value), field.FontSize);
+        output.Write("Q\n"u8);
         return output.ToArray();
     }
 
@@ -3764,6 +3902,9 @@ public sealed partial class PdfDocumentBuilder
                 $"{FormatNumber(x)} {FormatNumber(y)} Td\n");
             WriteShownText(output, shownValue, field.EmbeddedFont, fontUsage);
             output.Write("ET\n"u8);
+            // One rule per character, under or through its glyph, so the lines stop at the cell walls.
+            WriteTextDecorations(output, field.AppearanceStyle, x, y,
+                MeasureTextFieldText(field, shownValue), field.FontSize);
             cell++;
         }
         output.Write("Q\n"u8);
@@ -3795,7 +3936,7 @@ public sealed partial class PdfDocumentBuilder
                 Number(field.X), Number(field.Y),
                 Number(field.X + field.Width), Number(field.Y + field.Height)])),
             ("P", new PdfIndirectReference(pages[field.PageIndex].PageNumber, 0)),
-            ("F", new PdfInteger(4)),
+            ("F", new PdfInteger(FormWidgetFlags(field.FieldOptions.Visibility))),
             ("AS", Name("Normal")),
             ("H", Name(PushButtonHighlightName(field.HighlightMode))),
             ("DA", Latin1String(
@@ -4247,7 +4388,7 @@ public sealed partial class PdfDocumentBuilder
                 Number(field.X), Number(field.Y),
                 Number(field.X + field.Width), Number(field.Y + field.Height)])),
             ("P", new PdfIndirectReference(pages[field.PageIndex].PageNumber, 0)),
-            ("F", new PdfInteger(4)),
+            ("F", new PdfInteger(FormWidgetFlags(field.FieldOptions.Visibility))),
             ("AP", Dictionary(("N", new PdfIndirectReference(allocatedField.AppearanceNumber, 0))))
         };
         int flags = FormFieldFlags(field.FieldOptions);
@@ -4659,10 +4800,11 @@ public sealed partial class PdfDocumentBuilder
         else
         {
             output.WriteByte((byte)'<');
-            foreach (FontGlyphMapping mapping in embeddedFont.MapText(value))
+            foreach (FontGlyphMapping mapping in embeddedFont.MapVisualText(value))
             {
-                ushort code = usage?.AddMapping(mapping.Glyph, mapping.UnicodeSequence)
-                    ?? mapping.Glyph;
+                ushort code = usage is null ? mapping.Glyph
+                    : mapping.Mirrored ? usage.AddSubstituteMapping(mapping.Glyph, mapping.UnicodeSequence)
+                    : usage.AddMapping(mapping.Glyph, mapping.UnicodeSequence);
                 WriteAscii(output, code.ToString("X4", CultureInfo.InvariantCulture));
             }
             output.WriteByte((byte)'>');
@@ -4687,12 +4829,13 @@ public sealed partial class PdfDocumentBuilder
         return (formFontResources[embeddedFont], allocated.Type0Number, usage);
     }
 
-    private static bool EmbeddedMappingsEqual(
-        IReadOnlyDictionary<ushort, EmbeddedCharacterMapping> left,
+    // Two uses can share a subset when no character code means a different glyph or text in
+    // one than in the other.
+    private static bool EmbeddedMappingsCompatible(
+        SortedDictionary<ushort, EmbeddedCharacterMapping> left,
         IReadOnlyDictionary<ushort, EmbeddedCharacterMapping> right) =>
-        left.Count == right.Count && left.All(entry =>
-            right.TryGetValue(entry.Key, out EmbeddedCharacterMapping? value)
-            && value == entry.Value);
+        right.All(entry => !left.TryGetValue(entry.Key, out EmbeddedCharacterMapping? value)
+            || value == entry.Value);
 
     private void ValidateUniqueFieldName(string name)
     {
@@ -5087,8 +5230,12 @@ public sealed partial class PdfDocumentBuilder
         var entries = new List<(string Name, PdfObject Value)>();
         if (style.BackgroundColor.HasValue)
             entries.Add(("BG", RgbArray(style.BackgroundColor.Value)));
+        else if (style.MarkedTransparent)
+            entries.Add(("BG", new PdfArray([])));
         if (style.BorderColor.HasValue)
             entries.Add(("BC", RgbArray(style.BorderColor.Value)));
+        else if (style.MarkedTransparent)
+            entries.Add(("BC", new PdfArray([])));
         return Dictionary([.. entries]);
     }
 
@@ -5590,6 +5737,15 @@ public sealed partial class PdfDocumentBuilder
         return flags;
     }
 
+    private static int FormWidgetFlags(PdfFormFieldVisibility visibility) => visibility switch
+    {
+        PdfFormFieldVisibility.Visible => 4,
+        PdfFormFieldVisibility.Hidden => 2,
+        PdfFormFieldVisibility.VisibleButDoesNotPrint => 0,
+        PdfFormFieldVisibility.HiddenButPrintable => 36,
+        _ => throw new ArgumentOutOfRangeException(nameof(visibility))
+    };
+
     private static void ValidateFormFontText(TrueTypeFont font, string value, string parameterName)
     {
         if (!font.EmbeddingAllowed)
@@ -5608,7 +5764,7 @@ public sealed partial class PdfDocumentBuilder
         string.Join(" ", value.EnumerateRunes().Select(rune => $"U+{rune.Value:X4}"));
 
     private static void AddEmbeddedFontObjects(
-        List<PdfIndirectObject> objects, AllocatedEmbeddedFont allocated)
+        List<PdfIndirectObject> objects, AllocatedEmbeddedFont allocated, bool hinting)
     {
         var type0 = new PdfIndirectReference(allocated.Type0Number, 0);
         var cidFont = new PdfIndirectReference(allocated.CidFontNumber, 0);
@@ -5618,7 +5774,7 @@ public sealed partial class PdfDocumentBuilder
         var encoding = new PdfIndirectReference(allocated.EncodingNumber, 0);
         EmbeddedTrueTypeFontObjects values = PdfEmbeddedTrueTypeFontFactory.Create(
             allocated.Font, allocated.Mappings, type0, cidFont, descriptor, fontFile, toUnicode,
-            encoding);
+            encoding, hinting);
         objects.Add(new PdfIndirectObject(allocated.FontFileNumber, 0, values.FontFile, 0));
         objects.Add(new PdfIndirectObject(allocated.DescriptorNumber, 0, values.Descriptor, 0));
         objects.Add(new PdfIndirectObject(allocated.CidFontNumber, 0, values.CidFont, 0));
@@ -5720,10 +5876,12 @@ public sealed partial class PdfDocumentBuilder
 
             void WriteSimple(string prefix, string name, string ns, string? value)
             {
+                value = XmlSafe(value);
                 if (!string.IsNullOrEmpty(value)) xml.WriteElementString(prefix, name, ns, value);
             }
             void WriteAlternative(string name, string? value)
             {
+                value = XmlSafe(value);
                 if (string.IsNullOrEmpty(value)) return;
                 xml.WriteStartElement("dc", name, "http://purl.org/dc/elements/1.1/");
                 xml.WriteStartElement("rdf", "Alt", "http://www.w3.org/1999/02/22-rdf-syntax-ns#");
@@ -5734,6 +5892,7 @@ public sealed partial class PdfDocumentBuilder
             }
             void WriteSequence(string name, string? value)
             {
+                value = XmlSafe(value);
                 if (string.IsNullOrEmpty(value)) return;
                 xml.WriteStartElement("dc", name, "http://purl.org/dc/elements/1.1/");
                 xml.WriteStartElement("rdf", "Seq", "http://www.w3.org/1999/02/22-rdf-syntax-ns#");
@@ -5742,6 +5901,7 @@ public sealed partial class PdfDocumentBuilder
             }
             void WriteBag(string name, string? value)
             {
+                value = XmlSafe(value);
                 if (string.IsNullOrEmpty(value)) return;
                 xml.WriteStartElement("dc", name, "http://purl.org/dc/elements/1.1/");
                 xml.WriteStartElement("rdf", "Bag", "http://www.w3.org/1999/02/22-rdf-syntax-ns#");
@@ -5756,6 +5916,32 @@ public sealed partial class PdfDocumentBuilder
     internal static byte[] BuildXmp(PdfDocumentMetadata metadata) =>
         BuildXmp(metadata, PdfA4Flavor.None, pdfUa2: false);
 
+    // XML 1.0 cannot carry most control characters or an unpaired surrogate, though a PDF text string can.
+    // ImageMagick ends /Title with U+0000. The packet leaves them out and the /Info value keeps them.
+    internal static string? XmlSafe(string? value)
+    {
+        if (value is null) return null;
+        StringBuilder? kept = null;
+        for (int index = 0; index < value.Length; index++)
+        {
+            char character = value[index];
+            bool pair = char.IsHighSurrogate(character) && index + 1 < value.Length
+                && char.IsLowSurrogate(value[index + 1]);
+            bool valid = pair || character is (char)9 or (char)10 or (char)13
+                || character is >= (char)0x20 and <= (char)0xD7FF || character is >= (char)0xE000 and <= (char)0xFFFD;
+            if (!valid)
+            {
+                kept ??= new StringBuilder(value, 0, index, value.Length);
+                continue;
+            }
+            kept?.Append(character);
+            if (!pair) continue;
+            index++;
+            kept?.Append(value[index]);
+        }
+        return kept?.ToString() ?? value;
+    }
+
     private enum PdfA4Flavor
     {
         None,
@@ -5767,8 +5953,10 @@ public sealed partial class PdfDocumentBuilder
     private static byte[] DocumentIdentifier(IEnumerable<PdfIndirectObject> objects)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var hashing = new PdfHashingStream(hash);
         foreach (PdfIndirectObject value in objects.OrderBy(value => value.ObjectNumber))
-            hash.AppendData(PdfObjectWriter.Write(value));
+            PdfObjectWriter.Write(hashing, value);
+        hashing.Flush();
         return hash.GetHashAndReset()[..16];
     }
 
@@ -5825,6 +6013,7 @@ public sealed partial class PdfDocumentBuilder
         IReadOnlyDictionary<PdfStandardFont, PdfName> fonts,
         IReadOnlyCollection<EmbeddedFontUsage> embeddedFontUsages,
         IReadOnlyDictionary<PdfImage, PdfName> images,
+        IReadOnlyDictionary<PdfImageAsset, PdfName> assets,
         IReadOnlyDictionary<PdfOptionalContentGroup, PdfName> optionalContentGroups,
         IReadOnlyDictionary<PdfGraphicsState, PdfName> graphicsStates,
         IReadOnlyDictionary<PdfShading, PdfName> shadings,
@@ -5838,6 +6027,7 @@ public sealed partial class PdfDocumentBuilder
         Dictionary<PdfStandardFont, int> fontNumbers,
         IReadOnlyCollection<AllocatedEmbeddedFont> embeddedFonts,
         Dictionary<PdfImage, int> imageNumbers,
+        Dictionary<PdfImageAsset, PdfIndirectReference> assetReferences,
         Dictionary<PdfOptionalContentGroup, int> optionalContentNumbers,
         Dictionary<PdfGraphicsState, int> graphicsStateNumbers,
         Dictionary<PdfShading, int> shadingNumbers,
@@ -5856,10 +6046,12 @@ public sealed partial class PdfDocumentBuilder
                         font.Usages.Contains(usage)).Type0Number, 0))));
             entries.Add(("Font", new PdfDictionary(values)));
         }
-        if (images.Count > 0 || forms.Count > 0)
+        if (images.Count > 0 || forms.Count > 0 || assets.Count > 0)
         {
             var values = images.Select(entry => new KeyValuePair<PdfName, PdfObject>(
                 entry.Value, new PdfIndirectReference(imageNumbers[entry.Key], 0))).ToList();
+            values.AddRange(assets.Select(entry => new KeyValuePair<PdfName, PdfObject>(
+                entry.Value, assetReferences[entry.Key])));
             values.AddRange(forms.Select(entry => new KeyValuePair<PdfName, PdfObject>(
                 entry.Value, new PdfIndirectReference(formNumbers[entry.Key], 0))));
             entries.Add(("XObject", new PdfDictionary(values)));
@@ -5900,7 +6092,7 @@ public sealed partial class PdfDocumentBuilder
                     IndexedColorSpace(entry.Key))));
             colorSpaces.AddRange(calibratedColorSpaces.Select(entry =>
                 new KeyValuePair<PdfName, PdfObject>(entry.Value,
-                    CalibratedColorSpace(entry.Key))));
+                    PdfCalibratedColorSpaceWriter.Create(entry.Key))));
             entries.Add(("ColorSpace", new PdfDictionary(colorSpaces)));
         }
         return Dictionary([.. entries]);
@@ -5981,34 +6173,6 @@ public sealed partial class PdfDocumentBuilder
         }),
         new PdfInteger(colorSpace.EntryCount - 1),
         new PdfString(colorSpace.Palette.Span, PdfStringForm.Hexadecimal) ]);
-
-    private static PdfArray CalibratedColorSpace(PdfCalibratedColorSpace colorSpace)
-    {
-        var entries = new List<(string Name, PdfObject Value)>
-        {
-            ("WhitePoint", new PdfArray([
-                Number(colorSpace.WhiteX), Number(colorSpace.WhiteY), Number(colorSpace.WhiteZ)])),
-            ("BlackPoint", new PdfArray([
-                Number(colorSpace.BlackX), Number(colorSpace.BlackY), Number(colorSpace.BlackZ)]))
-        };
-        string name;
-        switch (colorSpace)
-        {
-            case PdfCalGrayColorSpace gray:
-                name = "CalGray";
-                entries.Add(("Gamma", Number(gray.Gamma)));
-                break;
-            case PdfCalRgbColorSpace rgb:
-                name = "CalRGB";
-                entries.Add(("Gamma", new PdfArray(rgb.Gamma.Select(Number))));
-                entries.Add(("Matrix", new PdfArray(rgb.Matrix.Select(Number))));
-                break;
-            default:
-                throw new NotSupportedException(
-                    $"Calibrated color space {colorSpace.GetType().FullName} cannot be authored.");
-        }
-        return new PdfArray([Name(name), Dictionary([.. entries])]);
-    }
 
     private static PdfDictionary GradientFunction(IReadOnlyList<PdfGradientStop> stops)
     {
@@ -6124,6 +6288,7 @@ public sealed partial class PdfDocumentBuilder
         IReadOnlyDictionary<PdfStandardFont, PdfName> Fonts,
         IReadOnlyList<EmbeddedFontUsage> EmbeddedFonts,
         IReadOnlyDictionary<PdfImage, PdfName> Images,
+        IReadOnlyDictionary<PdfImageAsset, PdfName> Assets,
         IReadOnlyDictionary<PdfOptionalContentGroup, PdfName> OptionalContentGroups,
         IReadOnlyDictionary<PdfGraphicsState, PdfName> GraphicsStates,
         IReadOnlyDictionary<PdfShading, PdfName> Shadings,
@@ -6193,7 +6358,8 @@ public sealed partial class PdfDocumentBuilder
         string MimeType,
         string? Description,
         PdfAssociatedFileRelationship Relationship,
-        DateTimeOffset? ModificationDate);
+        DateTimeOffset? ModificationDate,
+        DateTimeOffset? CreationDate);
     private sealed record AllocatedAttachment(
         AttachmentDefinition Definition, int EmbeddedFileNumber, int FileSpecificationNumber);
     private sealed record FileAttachmentAnnotationDefinition(

@@ -12,7 +12,8 @@ internal static class PdfEmbeddedTrueTypeFontFactory
         TrueTypeFont font, IReadOnlyDictionary<ushort, EmbeddedCharacterMapping> mappings,
         PdfIndirectReference _, PdfIndirectReference cidFontReference,
         PdfIndirectReference descriptorReference, PdfIndirectReference fontFileReference,
-        PdfIndirectReference toUnicodeReference, PdfIndirectReference encodingReference)
+        PdfIndirectReference toUnicodeReference, PdfIndirectReference encodingReference,
+        bool hinting = true)
     {
         byte[] fontProgram = font.FontData.ToArray();
         bool subset = false;
@@ -20,7 +21,7 @@ internal static class PdfEmbeddedTrueTypeFontFactory
         {
             try
             {
-                fontProgram = font.CreateSubset(mappings.Values.Select(mapping => mapping.Glyph));
+                fontProgram = font.CreateSubset(mappings.Values.Select(mapping => mapping.Glyph), hinting);
                 subset = true;
             }
             catch (NotSupportedException)
@@ -62,7 +63,7 @@ internal static class PdfEmbeddedTrueTypeFontFactory
         foreach (ushort glyph in mappings.Values.Select(mapping => mapping.Glyph).Distinct().Order())
         {
             widths.Add(new PdfInteger(glyph));
-            widths.Add(new PdfArray([new PdfInteger(font.GetPdfAdvanceWidth(glyph))]));
+            widths.Add(new PdfArray([Number(font.GetAdvanceWidth(glyph) * 1000d / font.UnitsPerEm)]));
         }
         var cidEntries = new List<(string Name, PdfObject Value)>
         {
@@ -79,18 +80,20 @@ internal static class PdfEmbeddedTrueTypeFontFactory
             cidEntries.Add(("CIDToGIDMap", Name("Identity")));
         PdfDictionary cidFont = Dictionary([.. cidEntries]);
         var toUnicode = CompressedStream(BuildToUnicodeMap(mappings));
-        (string encodingName, byte[] encodingMap) = BuildEncodingMap(mappings);
         // An embedded CMap stream must name itself and its character collection in the stream
         // dictionary, matching the CMap body; Acrobat rejects the font when these are absent.
+        bool identity = mappings.All(mapping => mapping.Key == mapping.Value.Glyph);
+        (string encodingName, byte[] encodingMap) = BuildEncodingMap(mappings, identity);
         var encoding = new PdfStream(Dictionary(
             ("Type", Name("CMap")), ("CMapName", Name(encodingName)),
             ("CIDSystemInfo", Dictionary(
                 ("Registry", Latin1String("Adobe")), ("Ordering", Latin1String("Identity")),
                 ("Supplement", new PdfInteger(0)))),
             ("Filter", Name("FlateDecode"))), Compress(encodingMap));
+        PdfObject type0Encoding = identity ? Name("Identity-H") : encodingReference;
         PdfDictionary type0 = Dictionary(
             ("Type", Name("Font")), ("Subtype", Name("Type0")),
-            ("BaseFont", baseFont), ("Encoding", encodingReference),
+            ("BaseFont", baseFont), ("Encoding", type0Encoding),
             ("DescendantFonts", new PdfArray([cidFontReference])),
             ("ToUnicode", toUnicodeReference));
         return new EmbeddedTrueTypeFontObjects(type0, cidFont, descriptor, fontFile, toUnicode, encoding);
@@ -103,13 +106,14 @@ internal static class PdfEmbeddedTrueTypeFontFactory
             "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n" +
             "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n" +
             "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
-        foreach (KeyValuePair<ushort, EmbeddedCharacterMapping>[] chunk in mappings.Chunk(100))
+        foreach (KeyValuePair<ushort, EmbeddedCharacterMapping>[] chunk in mappings
+            .Where(mapping => mapping.Value.UnicodeSequence is not null).Chunk(100))
         {
             text.Append(chunk.Length).Append(" beginbfchar\n");
             foreach ((ushort code, EmbeddedCharacterMapping mapping) in chunk)
             {
                 text.Append('<').Append(code.ToString("X4", CultureInfo.InvariantCulture)).Append("> <");
-                foreach (byte value in PdfUnicodeEncoding.EncodeBigEndian(mapping.UnicodeSequence))
+                foreach (byte value in PdfUnicodeEncoding.EncodeBigEndian(mapping.UnicodeSequence!))
                     text.Append(value.ToString("X2", CultureInfo.InvariantCulture));
                 text.Append(">\n");
             }
@@ -120,7 +124,7 @@ internal static class PdfEmbeddedTrueTypeFontFactory
     }
 
     private static (string Name, byte[] Data) BuildEncodingMap(
-        IReadOnlyDictionary<ushort, EmbeddedCharacterMapping> mappings)
+        IReadOnlyDictionary<ushort, EmbeddedCharacterMapping> mappings, bool identity)
     {
         var entries = new StringBuilder();
         foreach (KeyValuePair<ushort, EmbeddedCharacterMapping>[] chunk in mappings.Chunk(100))
@@ -131,11 +135,12 @@ internal static class PdfEmbeddedTrueTypeFontFactory
                     .Append("> ").Append(mapping.Glyph).Append('\n');
             entries.Append("endcidchar\n");
         }
-        // Each map is named after its own entries. Readers that keep CMaps as named resources
+        // Fork: each map a font uses is named after its own entries (a font on Identity-H uses none,
+        // so its map keeps the plain name). Readers that keep CMaps as named resources
         // (Adobe Reader) reused the first "KillerPDF-Identity" they met for every other font in the
         // file, so a page whose check mark was drawn first showed its Chinese text as empty boxes.
         // The name still starts with KillerPDF-Identity, which is how this engine recognizes its fonts.
-        string name = "KillerPDF-Identity-" + Convert.ToHexString(
+        string name = identity ? "KillerPDF-Identity" : "KillerPDF-Identity-" + Convert.ToHexString(
             System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(entries.ToString())))[..16];
         var text = new StringBuilder(
             "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n" +

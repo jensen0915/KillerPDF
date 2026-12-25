@@ -117,6 +117,8 @@ mscorlib.dll
 mscorrc.dll
 msquic.dll
 netstandard.dll
+openjp2.dll
+OpenJPEG-LICENSE.txt
 pdf-file.ico
 pdfium.dll
 PenImc_cor3.dll
@@ -363,6 +365,7 @@ System.Xml.XmlSerializer.dll
 System.Xml.XPath.dll
 System.Xml.XPath.XDocument.dll
 Tesseract.dll
+THIRD-PARTY-NOTICES.txt
 tr/PresentationCore.resources.dll
 tr/PresentationFramework.resources.dll
 tr/PresentationUI.resources.dll

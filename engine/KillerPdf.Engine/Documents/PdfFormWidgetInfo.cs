@@ -39,24 +39,49 @@ public sealed record PdfFormWidgetInfo
     public required int Generation { get; init; }
     /// <summary>Gets the fully qualified field name.</summary>
     public required string FieldName { get; init; }
+    /// <summary>Gets the effective user-facing field description.</summary>
+    public string Tooltip { get; init; } = string.Empty;
+    /// <summary>Gets the words drawn on a push button, from the widget's /MK, or an empty string.</summary>
+    public string Caption { get; init; } = string.Empty;
+    /// <summary>Gets the effective export mapping name.</summary>
+    public string MappingName { get; init; } = string.Empty;
     /// <summary>Gets the effective field type.</summary>
     public required PdfFormFieldKind FieldKind { get; init; }
     /// <summary>Gets the effective field flags.</summary>
     public required long Flags { get; init; }
+    /// <summary>Gets the widget annotation flags controlling screen and print visibility.</summary>
+    public long AnnotationFlags { get; init; }
     /// <summary>Gets the effective current value.</summary>
     public required string Value { get; init; }
     /// <summary>Gets every effective current value for a multi-select choice field.</summary>
     public IReadOnlyList<string> Values { get; init; } = [];
+    /// <summary>Gets the effective value restored when the field is reset.</summary>
+    public string DefaultValue { get; init; } = string.Empty;
+    /// <summary>Gets every effective reset value for a multi-select choice field.</summary>
+    public IReadOnlyList<string> DefaultValues { get; init; } = [];
     /// <summary>Gets the effective default appearance string.</summary>
     public required string DefaultAppearance { get; init; }
+    /// <summary>Gets the PostScript name, without a subset tag, of the embedded font the widget's normal
+    /// appearance draws with, or an empty string when it uses only standard fonts or has none.</summary>
+    public string AppearanceFontName { get; init; } = string.Empty;
+    /// <summary>Gets whether the field's /DS default style underlines its value (CSS text-decoration).</summary>
+    public bool Underline { get; init; }
+    /// <summary>Gets whether the field's /DS default style strikes its value through (CSS text-decoration).</summary>
+    public bool StrikeThrough { get; init; }
+    /// <summary>Gets whether the widget's /MK says it has no background (an empty /BG array).</summary>
+    public bool MarkedTransparent { get; init; }
+    /// <summary>Gets the effective horizontal text or choice alignment.</summary>
+    public PdfTextFieldAlignment Alignment { get; init; }
     /// <summary>Gets the widget background color, or null when none is defined.</summary>
     public PdfRgbColor? BackgroundColor { get; init; }
     /// <summary>Gets the widget border color, or null when none is defined.</summary>
     public PdfRgbColor? BorderColor { get; init; }
+    /// <summary>Gets the widget border width in points, from /BS /W or a legacy /Border array; 1 by default.</summary>
+    public double BorderWidth { get; init; } = 1;
+    /// <summary>Gets the widget border style from /BS /S; solid by default.</summary>
+    public Authoring.PdfFormFieldBorderStyle BorderStyle { get; init; }
     /// <summary>Gets the effective maximum text length, or zero when unspecified.</summary>
     public required int MaximumLength { get; init; }
-    /// <summary>Gets the effective inheritable quadding (/Q), or left when unspecified.</summary>
-    public PdfTextFieldAlignment Alignment { get; init; }
     /// <summary>Gets the widget's button on-state name, including the leading slash.</summary>
     public required string OnValue { get; init; }
     /// <summary>Gets whether the widget defines an activation action.</summary>

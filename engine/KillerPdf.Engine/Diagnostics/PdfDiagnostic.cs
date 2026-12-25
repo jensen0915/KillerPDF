@@ -1,4 +1,6 @@
 using KillerPdf.Engine.Syntax;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace KillerPdf.Engine.Diagnostics;
 
@@ -9,6 +11,8 @@ public enum PdfDiagnosticSeverity
     Information,
     /// <summary>A suspicious condition that does not prevent structural use.</summary>
     Warning,
+    /// <summary>The requested check is recognized but unavailable for this document or engine build.</summary>
+    Unsupported,
     /// <summary>A structural failure requiring repair or rejection.</summary>
     Error
 }
@@ -43,8 +47,10 @@ public sealed record PdfDiagnostic(
     int? ObjectNumber = null);
 
 /// <summary>The non-throwing structural inspection result used to decide whether repair is needed.</summary>
-public sealed class PdfInspectionReport
+public sealed partial class PdfInspectionReport
 {
+    private static readonly PdfInspectionCompactJsonContext CompactJson = new(JsonOptions(false));
+    private static readonly PdfInspectionIndentedJsonContext IndentedJson = new(JsonOptions(true));
     private readonly PdfDiagnostic[] _diagnostics;
 
     internal PdfInspectionReport(
@@ -80,4 +86,48 @@ public sealed class PdfInspectionReport
             && diagnostic.Code != PdfDiagnosticCode.AuthenticationFailed);
     /// <summary>Gets whether structural repair is required before normal processing.</summary>
     public bool RequiresRepair => !IsStructurallyValid;
+
+    /// <summary>Serializes the complete report using stable camel-case property and enum names.</summary>
+    public string ToJson(bool indented = false)
+    {
+        var report = new PdfInspectionReportJson(Version?.ToString(), StartXrefOffset,
+            CrossReferenceEntryCount, InspectedObjectCount, RequiresAuthentication,
+            IsStructurallyValid, RequiresRepair, Diagnostics);
+        return JsonSerializer.Serialize(report, indented
+            ? IndentedJson.PdfInspectionReportJson
+            : CompactJson.PdfInspectionReportJson);
+    }
+
+    private static JsonSerializerOptions JsonOptions(bool indented)
+    {
+        var options = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = indented
+        };
+        options.Converters.Add(
+            new JsonStringEnumConverter<PdfDiagnosticCode>(JsonNamingPolicy.CamelCase));
+        options.Converters.Add(
+            new JsonStringEnumConverter<PdfDiagnosticSeverity>(JsonNamingPolicy.CamelCase));
+        return options;
+    }
+
+    private sealed record PdfInspectionReportJson(
+        string? Version,
+        long? StartXrefOffset,
+        int? CrossReferenceEntryCount,
+        int InspectedObjectCount,
+        bool RequiresAuthentication,
+        bool IsStructurallyValid,
+        bool RequiresRepair,
+        IReadOnlyList<PdfDiagnostic> Diagnostics);
+
+    [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+    [JsonSerializable(typeof(PdfInspectionReportJson))]
+    private sealed partial class PdfInspectionCompactJsonContext : JsonSerializerContext;
+
+    [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+        WriteIndented = true)]
+    [JsonSerializable(typeof(PdfInspectionReportJson))]
+    private sealed partial class PdfInspectionIndentedJsonContext : JsonSerializerContext;
 }

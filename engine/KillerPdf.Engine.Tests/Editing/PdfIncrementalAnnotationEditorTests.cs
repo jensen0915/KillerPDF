@@ -603,6 +603,162 @@ public sealed class PdfIncrementalAnnotationEditorTests
             error.Message, StringComparison.Ordinal);
     }
 
+    private static PdfDocument TwoPagesSharingAnnotationName(bool blankPageAfter = false)
+    {
+        var builder = new PdfDocumentBuilder().AddBlankPage().AddBlankPage();
+        PdfDocument source = PdfDocument.Open(
+            (blankPageAfter ? builder.AddBlankPage() : builder).Build());
+        var setup = new PdfIncrementalUpdateBuilder(source);
+        foreach ((PdfIndirectReference reference, PdfDictionary page) in Pages(source).Take(2))
+        {
+            PdfIndirectReference annotation = setup.AddObject(new PdfDictionary([
+                new(Name("Type"), Name("Annot")),
+                new(Name("Subtype"), Name("Text")),
+                new(Name("Rect"), new PdfArray([
+                    new PdfInteger(0), new PdfInteger(0),
+                    new PdfInteger(10), new PdfInteger(10)
+                ])),
+                new(Name("P"), reference),
+                new(Name("NM"), new PdfString("shared-name"u8, PdfStringForm.Literal))
+            ]));
+            setup.ReplaceObject(reference.ObjectNumber, new PdfDictionary(page.Append(
+                new KeyValuePair<PdfName, PdfObject>(Name("Annots"),
+                    new PdfArray([annotation])))));
+        }
+        return PdfDocument.Open(setup.Build());
+    }
+
+    private static PdfObject Dereference(PdfDocument document, PdfObject value) =>
+        value is PdfIndirectReference reference ? document.Resolve(reference) : value;
+
+    private static int AnnotationCount(PdfDocument document, int pageIndex) =>
+        Pages(document)[pageIndex].Page.TryGetValue(Name("Annots"), out PdfObject? annots)
+            ? ((PdfArray)Dereference(document, annots)).Count : 0;
+
+    [Fact]
+    public void Build_AllowsTheSameAnnotationNameOnDifferentPages()
+    {
+        PdfDocument source = TwoPagesSharingAnnotationName();
+
+        PdfDocument saved = PdfDocument.Open(new PdfIncrementalAnnotationEditor(source)
+            .AddTextNote(0, 50, 50, "New note")
+            .Build());
+
+        Assert.Equal(2, AnnotationCount(saved, 0));
+        Assert.Equal(1, AnnotationCount(saved, 1));
+    }
+
+    [Fact]
+    public void RemoveAnnotation_RemovesOnlyTheNamedPagesAnnotation()
+    {
+        PdfDocument saved = PdfDocument.Open(new PdfIncrementalAnnotationEditor(
+                TwoPagesSharingAnnotationName())
+            .RemoveAnnotation(1, "shared-name")
+            .Build());
+
+        Assert.Equal(1, AnnotationCount(saved, 0));
+        Assert.Equal(0, AnnotationCount(saved, 1));
+    }
+
+    [Fact]
+    public void RemoveAnnotation_AllowsTheSameNameOnEachPageInOneRevision()
+    {
+        PdfDocument saved = PdfDocument.Open(new PdfIncrementalAnnotationEditor(
+                TwoPagesSharingAnnotationName())
+            .RemoveAnnotation(0, "shared-name")
+            .RemoveAnnotation(1, "shared-name")
+            .Build());
+
+        Assert.Equal(0, AnnotationCount(saved, 0));
+        Assert.Equal(0, AnnotationCount(saved, 1));
+    }
+
+    [Fact]
+    public void Names_AreCheckedPerPageNotPerDocument()
+    {
+        var editor = new PdfIncrementalAnnotationEditor(TwoPagesSharingAnnotationName())
+            .RemoveAnnotation(0, "shared-name");
+
+        Assert.Throws<ArgumentException>(() =>
+            editor.AddTextNote(1, 50, 50, "Clash", name: "shared-name"));
+        PdfDocument saved = PdfDocument.Open(editor
+            .AddTextNote(0, 50, 50, "Replacement", name: "shared-name")
+            .Build());
+
+        Assert.Equal(1, AnnotationCount(saved, 0));
+        Assert.Equal(1, AnnotationCount(saved, 1));
+    }
+
+    [Fact]
+    public void Reply_ResolvesToTheTargetOnItsOwnPage()
+    {
+        PdfDocument source = TwoPagesSharingAnnotationName();
+        var expected = (PdfIndirectReference)((PdfArray)Dereference(source,
+            Pages(source)[1].Page[Name("Annots")]))[0];
+
+        PdfDocument saved = PdfDocument.Open(new PdfIncrementalAnnotationEditor(source)
+            .AddTextNote(1, 50, 50, "Reply", name: "reply", inReplyTo: "shared-name")
+            .Build());
+
+        var annots = (PdfArray)Dereference(saved, Pages(saved)[1].Page[Name("Annots")]);
+        var reply = (PdfDictionary)Dereference(saved, annots[1]);
+        Assert.Equal(expected.ObjectNumber,
+            ((PdfIndirectReference)reply[Name("IRT")]).ObjectNumber);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(1)]
+    public void NewName_CannotChangeWhatAnEarlierReplyPointsAt(int laterPage)
+    {
+        var editor = new PdfIncrementalAnnotationEditor(PdfDocument.Open(new PdfDocumentBuilder()
+                .AddBlankPage().AddBlankPage().AddBlankPage().Build()))
+            .AddTextNote(0, 50, 50, "Target", name: "target")
+            .AddTextNote(1, 50, 50, "Reply", name: "reply", inReplyTo: "target");
+
+        Assert.Throws<ArgumentException>(() =>
+            editor.AddTextNote(laterPage, 80, 80, "Clash", name: "target"));
+    }
+
+    [Fact]
+    public void RemoveAnnotation_CannotRetargetAPendingReply()
+    {
+        var editor = new PdfIncrementalAnnotationEditor(TwoPagesSharingAnnotationName())
+            .AddTextNote(0, 50, 50, "Reply", inReplyTo: "shared-name");
+
+        Assert.Throws<ArgumentException>(() => editor.RemoveAnnotation(0, "shared-name"));
+    }
+
+    [Fact]
+    public void RemoveAnnotationAt_CannotRetargetAPendingReply()
+    {
+        var editor = new PdfIncrementalAnnotationEditor(TwoPagesSharingAnnotationName())
+            .AddTextNote(0, 50, 50, "Reply", inReplyTo: "shared-name");
+
+        Assert.Throws<ArgumentException>(() => editor.RemoveAnnotationAt(0, 0));
+    }
+
+    [Fact]
+    public void RemoveAnnotation_AllowsTheSameNameOnAPageTheReplyDoesNotTarget()
+    {
+        PdfDocument saved = PdfDocument.Open(new PdfIncrementalAnnotationEditor(
+                TwoPagesSharingAnnotationName())
+            .AddTextNote(1, 50, 50, "Reply", inReplyTo: "shared-name")
+            .RemoveAnnotation(0, "shared-name")
+            .Build());
+
+        Assert.Equal(0, AnnotationCount(saved, 0));
+    }
+
+    [Fact]
+    public void Reply_RejectsAnAmbiguousTargetOnAnotherPage()
+    {
+        PdfDocument source = TwoPagesSharingAnnotationName(blankPageAfter: true);
+
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalAnnotationEditor(source)
+            .AddTextNote(2, 50, 50, "Reply", inReplyTo: "shared-name"));
+    }
+
     [Fact]
     public void Build_RejectsGeneratedAnnotationNameCollision()
     {
@@ -1461,6 +1617,42 @@ public sealed class PdfIncrementalAnnotationEditorTests
     }
 
     [Fact]
+    public void Build_RetargetsExistingLinksWithoutChangingTheirGeometry()
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage().AddBlankPage()
+            .AddNamedDestination("chapter", 1)
+            .AddUriLink(0, 20, 30, 80, 16, "https://old.example")
+            .AddPageLink(0, 20, 60, 80, 16, 0)
+            .AddNamedDestinationLink(0, 20, 90, 80, 16, "chapter")
+            .Build());
+
+        PdfDocument updated = PdfDocument.Open(
+            new PdfIncrementalAnnotationEditor(source)
+                .SetLinkDestinationAt(0, 0, 1, PdfDestination.FitWidth(700))
+                .SetLinkNamedDestinationAt(0, 1, "chapter")
+                .SetLinkUriAt(0, 2, "https://killerpdf.net")
+                .Build());
+
+        PdfArray annotations = Assert.IsType<PdfArray>(
+            Pages(updated)[0].Page[Name("Annots")]);
+        PdfDictionary pageLink = ResolveDictionary(updated, annotations[0]);
+        PdfDictionary namedLink = ResolveDictionary(updated, annotations[1]);
+        PdfDictionary uriLink = ResolveDictionary(updated, annotations[2]);
+        PdfArray destination = Assert.IsType<PdfArray>(pageLink[Name("Dest")]);
+        PdfDictionary action = Assert.IsType<PdfDictionary>(uriLink[Name("A")]);
+
+        Assert.Equal("FitH", Assert.IsType<PdfName>(destination[1]).ValueAsLatin1());
+        Assert.IsType<PdfString>(namedLink[Name("Dest")]);
+        Assert.Equal("URI", Assert.IsType<PdfName>(action[Name("S")]).ValueAsLatin1());
+        Assert.False(pageLink.ContainsKey(Name("A")));
+        Assert.False(namedLink.ContainsKey(Name("A")));
+        Assert.False(uriLink.ContainsKey(Name("Dest")));
+        Assert.Equal(20, Assert.IsType<PdfInteger>(
+            Assert.IsType<PdfArray>(pageLink[Name("Rect")])[0]).Value);
+    }
+
+    [Fact]
     public void Build_AppendsTaggedFileAttachmentUsingExistingFileSpecification()
     {
         PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
@@ -1521,6 +1713,75 @@ public sealed class PdfIncrementalAnnotationEditorTests
             0, 0, 0, 0, "present.txt"));
         Assert.Throws<ArgumentOutOfRangeException>(() => editor.AddFileAttachmentAnnotation(
             0, 0, 0, 24, "present.txt", icon: (PdfFileAttachmentIcon)99));
+    }
+
+    [Fact]
+    public void SetFileAttachmentIconAt_ChangesOnlyFileAttachmentIcons()
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage()
+            .AddAttachment("evidence.txt", "proof"u8.ToArray(), "text/plain")
+            .AddFileAttachmentAnnotation(0, 20, 30, 24, "evidence.txt",
+                icon: PdfFileAttachmentIcon.Paperclip)
+            .AddUriLink(0, 60, 30, 40, 20, "https://example.test")
+            .Build());
+        int attachmentIndex = Assert.Single(
+            PdfAttachmentReader.ReadPageAnnotations(source, 0)).AnnotationIndex;
+        int linkIndex = attachmentIndex == 0 ? 1 : 0;
+
+        PdfDocument updated = PdfDocument.Open(
+            new PdfIncrementalAnnotationEditor(source)
+                .SetFileAttachmentIconAt(0, attachmentIndex, PdfFileAttachmentIcon.Tag)
+                .Build());
+        PdfAttachmentAnnotationInfo attachment = Assert.Single(
+            PdfAttachmentReader.ReadPageAnnotations(updated, 0));
+        PdfDictionary annotation = ResolveDictionary(updated,
+            Assert.IsType<PdfArray>(Pages(updated)[0].Page[Name("Annots")])[attachmentIndex]);
+
+        Assert.Equal("Tag", attachment.Icon);
+        Assert.False(annotation.ContainsKey(Name("AP")));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new PdfIncrementalAnnotationEditor(updated)
+                .SetFileAttachmentIconAt(0, attachmentIndex, (PdfFileAttachmentIcon)99));
+        Assert.Throws<InvalidOperationException>(() =>
+            new PdfIncrementalAnnotationEditor(updated)
+                .SetFileAttachmentIconAt(0, linkIndex, PdfFileAttachmentIcon.Graph));
+    }
+
+    [Fact]
+    public void SetFileAttachmentAt_ChangesOnlyTheReferencedEmbeddedFile()
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage()
+            .AddAttachment("first.txt", "first payload"u8.ToArray(), "text/plain")
+            .AddAttachment("second.json", "{\"second\":true}"u8.ToArray(), "application/json")
+            .AddFileAttachmentAnnotation(0, 20, 30, 24, "first.txt",
+                "Review this file", PdfFileAttachmentIcon.PushPin)
+            .AddUriLink(0, 60, 30, 40, 20, "https://example.test")
+            .Build());
+        int attachmentIndex = Assert.Single(
+            PdfAttachmentReader.ReadPageAnnotations(source, 0)).AnnotationIndex;
+        int linkIndex = attachmentIndex == 0 ? 1 : 0;
+
+        PdfDocument updated = PdfDocument.Open(
+            new PdfIncrementalAnnotationEditor(source)
+                .SetFileAttachmentAt(0, attachmentIndex, "SECOND.JSON")
+                .Build());
+        PdfAttachmentAnnotationInfo attachment = Assert.Single(
+            PdfAttachmentReader.ReadPageAnnotations(updated, 0));
+
+        Assert.Equal("second.json", attachment.Attachment.FileName);
+        Assert.Equal("application/json", attachment.Attachment.MimeType);
+        Assert.Equal("{\"second\":true}",
+            Encoding.UTF8.GetString(attachment.Attachment.Data.Span));
+        Assert.Equal("Review this file", attachment.Contents);
+        Assert.Equal("PushPin", attachment.Icon);
+        Assert.Throws<ArgumentException>(() =>
+            new PdfIncrementalAnnotationEditor(updated)
+                .SetFileAttachmentAt(0, attachmentIndex, "missing.txt"));
+        Assert.Throws<InvalidOperationException>(() =>
+            new PdfIncrementalAnnotationEditor(updated)
+                .SetFileAttachmentAt(0, linkIndex, "first.txt"));
     }
 
     [Fact]
@@ -1972,7 +2233,8 @@ public sealed class PdfIncrementalAnnotationEditorTests
         Assert.Throws<ArgumentException>(() => editor.AddRedactionMark(
             0, []));
         Assert.Throws<ArgumentException>(() => editor.AddRedactionMark(0,
-            [Quad(0, 0, 10, 10)], overlayText: "é"));
+            [Quad(0, 0, 10, 10)], overlayText: "\u79d8"));
+        editor.AddRedactionMark(0, [Quad(0, 0, 10, 10)], overlayText: "Caf\u00e9");
         Assert.Throws<ArgumentOutOfRangeException>(() => editor.AddRedactionMark(0,
             [Quad(0, 0, 10, 10)], opacity: 2));
         Assert.Throws<ArgumentOutOfRangeException>(() => editor.AddRedactionMark(0,
@@ -2025,6 +2287,180 @@ public sealed class PdfIncrementalAnnotationEditorTests
         Assert.Throws<ArgumentOutOfRangeException>(() => editor.AddLine(
             0, new PdfPoint(0, 0), new PdfPoint(10, 10),
             intent: (PdfLineAnnotationIntent)99));
+    }
+
+    [Fact]
+    public void Build_WritesEditableCalibratedLineMeasurement()
+    {
+        var profile = new PdfMeasurementProfile("Site plan", 0.125, "ft", 3);
+        PdfDocument reopened = PdfDocument.Open(
+            new PdfIncrementalAnnotationEditor(PdfDocument.Open(
+                new PdfDocumentBuilder().AddBlankPage().Build()))
+                .AddLine(0, new PdfPoint(20, 30), new PdfPoint(120, 30),
+                    contents: "12.500 ft", measurement: profile)
+                .Build());
+
+        PdfDictionary annotation = ResolveDictionary(reopened,
+            Assert.IsType<PdfArray>(Pages(reopened)[0].Page[Name("Annots")])[0]);
+        Assert.Equal("LineDimension", Assert.IsType<PdfName>(
+            annotation[Name("IT")]).ValueAsLatin1());
+        PdfDictionary measure = Assert.IsType<PdfDictionary>(annotation[Name("Measure")]);
+        Assert.Equal("RL", Assert.IsType<PdfName>(measure[Name("Subtype")]).ValueAsLatin1());
+        PdfDictionary scale = Assert.IsType<PdfDictionary>(
+            Assert.IsType<PdfArray>(measure[Name("X")])[0]);
+        Assert.Equal(0.125, Assert.IsType<PdfReal>(scale[Name("C")]).Value);
+        PdfDictionary distance = Assert.IsType<PdfDictionary>(
+            Assert.IsType<PdfArray>(measure[Name("D")])[0]);
+        // The distance format converts from the /X unit, so it carries no second scale.
+        Assert.Equal(1, Assert.IsType<PdfInteger>(distance[Name("C")]).Value);
+        Assert.Equal(1000, Assert.IsType<PdfInteger>(distance[Name("D")]).Value);
+        ReadOnlySpan<byte> units = Assert.IsType<PdfString>(distance[Name("U")]).Bytes.Span;
+        Assert.Equal("ft", Encoding.BigEndianUnicode.GetString(units[2..]));
+        _ = new PdfIncrementalPageEditor(reopened);
+
+        var editor = new PdfIncrementalAnnotationEditor(reopened);
+        Assert.Throws<ArgumentException>(() => editor.AddLine(
+            0, new PdfPoint(0, 0), new PdfPoint(10, 10),
+            intent: PdfLineAnnotationIntent.Arrow, measurement: profile));
+    }
+
+    [Fact]
+    public void Build_WritesMeasurementLeaderLinesAndExpandedAppearance()
+    {
+        var profile = new PdfMeasurementProfile("Plan", 0.25, "m", 2);
+        PdfDocument reopened = PdfDocument.Open(
+            new PdfIncrementalAnnotationEditor(PdfDocument.Open(
+                new PdfDocumentBuilder().AddBlankPage().Build()))
+                .AddLine(0, new PdfPoint(20, 30), new PdfPoint(120, 30),
+                    measurement: profile, leaderLineLength: 12,
+                    leaderLineExtension: 3)
+                .Build());
+
+        PdfDictionary annotation = ResolveDictionary(reopened,
+            Assert.IsType<PdfArray>(Pages(reopened)[0].Page[Name("Annots")])[0]);
+        Assert.Equal(12, Assert.IsType<PdfInteger>(annotation[Name("LL")]).Value);
+        Assert.Equal(3, Assert.IsType<PdfInteger>(annotation[Name("LLE")]).Value);
+        PdfArray rectangle = Assert.IsType<PdfArray>(annotation[Name("Rect")]);
+        Assert.True(Assert.IsType<PdfReal>(rectangle[3]).Value > 42);
+        PdfStream appearance = Assert.IsType<PdfStream>(reopened.Resolve(
+            Assert.IsType<PdfIndirectReference>(
+                Assert.IsType<PdfDictionary>(annotation[Name("AP")])[Name("N")])));
+        string appearanceText = Encoding.ASCII.GetString(appearance.EncodedData.Span);
+        Assert.Equal(4, appearanceText.Split(" l\n").Length);
+
+        var editor = new PdfIncrementalAnnotationEditor(reopened);
+        Assert.Throws<ArgumentException>(() => editor.AddLine(0,
+            new PdfPoint(0, 0), new PdfPoint(10, 0), leaderLineExtension: 1));
+    }
+
+    [Fact]
+    public void Build_WritesCalibratedPolylineAndPolygonMeasurements()
+    {
+        var profile = new PdfMeasurementProfile("Plan", 0.5, "m", 2);
+        PdfDocument reopened = PdfDocument.Open(new PdfIncrementalAnnotationEditor(
+            PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage(200, 200).Build()))
+            .AddPolyline(0, [new PdfPoint(10, 10), new PdfPoint(50, 10),
+                new PdfPoint(50, 60)], measurement: profile)
+            .AddPolygon(0, [new PdfPoint(80, 10), new PdfPoint(120, 10),
+                new PdfPoint(120, 60)], measurement: profile)
+            .Build());
+        PdfArray annotations = Assert.IsType<PdfArray>(
+            Pages(reopened)[0].Page[Name("Annots")]);
+        PdfDictionary polyline = ResolveDictionary(reopened, annotations[0]);
+        PdfDictionary polygon = ResolveDictionary(reopened, annotations[1]);
+
+        Assert.Equal("PolyLineDimension", Assert.IsType<PdfName>(
+            polyline[Name("IT")]).ValueAsLatin1());
+        Assert.False(Assert.IsType<PdfDictionary>(polyline[Name("Measure")])
+            .ContainsKey(Name("A")));
+        PdfDictionary measure = Assert.IsType<PdfDictionary>(polygon[Name("Measure")]);
+        PdfDictionary area = Assert.IsType<PdfDictionary>(
+            Assert.IsType<PdfArray>(measure[Name("A")])[0]);
+        Assert.Equal(1, Assert.IsType<PdfInteger>(area[Name("C")]).Value);
+        Assert.Equal(0.5, Assert.IsType<PdfReal>(Assert.IsType<PdfDictionary>(
+            Assert.IsType<PdfArray>(measure[Name("X")])[0])[Name("C")]).Value);
+    }
+
+    [Fact]
+    public void Build_WritesEditableAngleMeasurementWithCalculatedLabel()
+    {
+        PdfDocument reopened = PdfDocument.Open(new PdfIncrementalAnnotationEditor(
+            PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage(200, 200).Build()))
+            .AddAngleMeasurement(0, new PdfPoint(50, 100), new PdfPoint(50, 50),
+                new PdfPoint(100, 50), precision: 2)
+            .Build());
+
+        PdfDictionary annotation = ResolveDictionary(reopened,
+            Assert.IsType<PdfArray>(Pages(reopened)[0].Page[Name("Annots")])[0]);
+        Assert.Equal("PolyLine", Assert.IsType<PdfName>(
+            annotation[Name("Subtype")]).ValueAsLatin1());
+        Assert.Equal("PolyLineDimension", Assert.IsType<PdfName>(
+            annotation[Name("IT")]).ValueAsLatin1());
+        Assert.Equal(6, Assert.IsType<PdfArray>(annotation[Name("Vertices")]).Count);
+        ReadOnlySpan<byte> contents = Assert.IsType<PdfString>(
+            annotation[Name("Contents")]).Bytes.Span;
+        Assert.Equal("90.00 deg", Encoding.BigEndianUnicode.GetString(contents[2..]));
+        Assert.False(annotation.ContainsKey(Name("Measure")));
+
+        var editor = new PdfIncrementalAnnotationEditor(reopened);
+        Assert.Throws<ArgumentException>(() => editor.AddAngleMeasurement(0,
+            new PdfPoint(0, 0), new PdfPoint(0, 0), new PdfPoint(1, 0)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => editor.AddAngleMeasurement(0,
+            new PdfPoint(0, 1), new PdfPoint(0, 0), new PdfPoint(1, 0), precision: 11));
+        Assert.Throws<ArgumentOutOfRangeException>(() => editor.AddAngleMeasurement(0,
+            new PdfPoint(0, 1), new PdfPoint(0, 0), new PdfPoint(1, 0), arcRadius: 0));
+    }
+
+    [Fact]
+    public void Build_DrawsTheAngleArcOnlyWhenARadiusIsGiven()
+    {
+        static string Appearance(double? arcRadius)
+        {
+            PdfDocument reopened = PdfDocument.Open(new PdfIncrementalAnnotationEditor(
+                PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage(200, 200).Build()))
+                .AddAngleMeasurement(0, new PdfPoint(50, 100), new PdfPoint(50, 50),
+                    new PdfPoint(100, 50), arcRadius: arcRadius)
+                .Build());
+            PdfDictionary annotation = ResolveDictionary(reopened,
+                Assert.IsType<PdfArray>(Pages(reopened)[0].Page[Name("Annots")])[0]);
+            PdfStream stream = Assert.IsType<PdfStream>(reopened.Resolve(Assert.IsType<PdfIndirectReference>(
+                Assert.IsType<PdfDictionary>(annotation[Name("AP")])[Name("N")])));
+            return Encoding.Latin1.GetString(PdfStreamDecoder.Decode(stream));
+        }
+
+        static int Count(string text, string value) =>
+            (text.Length - text.Replace(value, "", StringComparison.Ordinal).Length) / value.Length;
+
+        string plain = Appearance(null);
+        string withArc = Appearance(10);
+        Assert.Equal(1, Count(plain, "S\n"));
+        Assert.Equal(2, Count(withArc, "S\n"));
+        // A right angle at one segment per 7.5 degrees adds 12 segments to the arms' two.
+        Assert.Equal(Count(plain, " l\n") + 12, Count(withArc, " l\n"));
+    }
+
+    [Fact]
+    public void Build_WritesCalculatedPerimeterAndAreaMeasurements()
+    {
+        var profile = new PdfMeasurementProfile("Plan", 0.5, "m", 2);
+        PdfPoint[] triangle = [new(10, 10), new(13, 10), new(13, 14)];
+        PdfDocument reopened = PdfDocument.Open(new PdfIncrementalAnnotationEditor(
+            PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage(200, 200).Build()))
+            .AddPerimeterMeasurement(0, triangle, profile)
+            .AddAreaMeasurement(0, triangle, profile)
+            .Build());
+        PdfArray annotations = Assert.IsType<PdfArray>(
+            Pages(reopened)[0].Page[Name("Annots")]);
+        PdfDictionary perimeter = ResolveDictionary(reopened, annotations[0]);
+        PdfDictionary area = ResolveDictionary(reopened, annotations[1]);
+
+        Assert.Equal(8, Assert.IsType<PdfArray>(perimeter[Name("Vertices")]).Count);
+        Assert.Equal("6.00 m", Encoding.BigEndianUnicode.GetString(
+            Assert.IsType<PdfString>(perimeter[Name("Contents")]).Bytes.Span[2..]));
+        Assert.Equal("1.50 m^2", Encoding.BigEndianUnicode.GetString(
+            Assert.IsType<PdfString>(area[Name("Contents")]).Bytes.Span[2..]));
+        Assert.True(Assert.IsType<PdfDictionary>(area[Name("Measure")])
+            .ContainsKey(Name("A")));
     }
 
     [Fact]

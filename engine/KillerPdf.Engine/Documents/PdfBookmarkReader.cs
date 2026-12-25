@@ -31,9 +31,11 @@ public static class PdfBookmarkReader
         PdfPageTree tree = PdfPageTree.Read(document);
         if (!tree.Catalog.TryGetValue(OutlinesName, out PdfObject? outlinesValue))
             return [];
-        PdfDictionary outlines = Resolve(document, outlinesValue, "The catalog /Outlines value")
-            as PdfDictionary ?? throw new InvalidOperationException(
-                "The catalog /Outlines value is not a dictionary.");
+        // A null or dangling /Outlines is common and means the document has no outline.
+        PdfObject outlinesResolved = Resolve(document, outlinesValue, "The catalog /Outlines value");
+        if (outlinesResolved is PdfNull) return [];
+        PdfDictionary outlines = outlinesResolved as PdfDictionary ?? throw new InvalidOperationException(
+            "The catalog /Outlines value is not a dictionary.");
         if (!outlines.TryGetValue(FirstName, out PdfObject? first)) return [];
 
         var pages = tree.Pages.ToDictionary(
@@ -66,23 +68,14 @@ public static class PdfBookmarkReader
                     : throw new InvalidOperationException("A bookmark item has no valid /Title string.");
                 IReadOnlyList<PdfBookmarkInfo> children = item.TryGetValue(FirstName, out PdfObject? child)
                     ? ReadSiblings(child, depth + 1) : [];
-                long outlineCount = Integer(document, item, CountName, 0, "A bookmark /Count");
-                long styleValue = Integer(document, item, StyleName, 0, "A bookmark /F");
-                if ((styleValue & ~3L) != 0)
-                    throw new InvalidOperationException("A bookmark /F value contains unsupported flags.");
+                // The look of an item is cosmetic: a value that cannot be read loses that value, not the outline.
+                long outlineCount = TolerantInteger(item, CountName, 0, "A bookmark /Count");
+                long styleValue = TolerantInteger(item, StyleName, 0, "A bookmark /F");
+                if ((styleValue & ~3L) != 0) styleValue = 0;
                 PdfRgbColor? color = ReadColor(document, item);
 
-                PdfObject? rawDestination = null;
-                if (item.TryGetValue(DestinationName, out PdfObject? direct)) rawDestination = direct;
-                else if (item.TryGetValue(ActionName, out PdfObject? actionValue)
-                    && Resolve(document, actionValue, "A bookmark action") is PdfDictionary action
-                    && action.TryGetValue(ActionTypeName, out PdfObject? typeValue)
-                    && Resolve(document, typeValue, "A bookmark action type") is PdfName type
-                    && type.Equals(GoToName)
-                    && action.TryGetValue(ActionDestinationName, out PdfObject? actionDestination))
-                    rawDestination = actionDestination;
                 (int? pageIndex, string? named, PdfDestination? destination) =
-                    ReadDestination(document, rawDestination, pages, namedDestinations);
+                    ReadItemDestination(item);
                 result.Add(new PdfBookmarkInfo
                 {
                     ObjectNumber = reference.ObjectNumber,
@@ -100,22 +93,68 @@ public static class PdfBookmarkReader
             }
             return result;
         }
+
+        // A malformed destination loses only the destination: the item keeps its title and the rest of the outline stays readable.
+        (int? PageIndex, string? Named, PdfDestination? Destination) ReadItemDestination(PdfDictionary item)
+        {
+            try
+            {
+                PdfObject? rawDestination = null;
+                if (item.TryGetValue(DestinationName, out PdfObject? direct)) rawDestination = direct;
+                else if (item.TryGetValue(ActionName, out PdfObject? actionValue)
+                    && Resolve(document, actionValue, "A bookmark action") is PdfDictionary action
+                    && action.TryGetValue(ActionTypeName, out PdfObject? typeValue)
+                    && Resolve(document, typeValue, "A bookmark action type") is PdfName type
+                    && type.Equals(GoToName)
+                    && action.TryGetValue(ActionDestinationName, out PdfObject? actionDestination))
+                    rawDestination = actionDestination;
+                return ReadDestination(document, rawDestination, pages, namedDestinations);
+            }
+            catch (Exception error) when (PdfReaderDamage.Is(error))
+            {
+                return (null, null, null);
+            }
+        }
+
+        long TolerantInteger(PdfDictionary item, PdfName key, long fallback, string description)
+        {
+            try
+            {
+                return Integer(document, item, key, fallback, description);
+            }
+            catch (Exception error) when (PdfReaderDamage.Is(error))
+            {
+                return fallback;
+            }
+        }
     }
 
     private static Dictionary<string, PdfObject> ReadNamedDestinations(
         PdfDocument document, PdfDictionary catalog)
     {
         var result = new Dictionary<string, PdfObject>(StringComparer.Ordinal);
-        if (catalog.TryGetValue(NamesName, out PdfObject? namesValue)
-            && Resolve(document, namesValue, "The catalog /Names value") is PdfDictionary names
-            && names.TryGetValue(DestsName, out PdfObject? destinationTree))
-            foreach (PdfNameTreeEntry entry in PdfNameTree.Read(document, destinationTree))
-                result.Add(PdfUnicodeEncoding.DecodeTextString(
-                    entry.Key.Bytes.Span, "A named destination key"), entry.Value);
-        if (catalog.TryGetValue(DestsName, out PdfObject? legacyValue)
-            && Resolve(document, legacyValue, "The catalog /Dests value") is PdfDictionary legacy)
-            foreach ((PdfName key, PdfObject value) in legacy)
-                result.TryAdd(key.ValueAsLatin1(), value);
+        // Named destinations are a lookup: a /Names or /Dests value that cannot be read costs the names
+        // it holds and never the outline.
+        try
+        {
+            if (catalog.TryGetValue(NamesName, out PdfObject? namesValue)
+                && Resolve(document, namesValue, "The catalog /Names value") is PdfDictionary names
+                && names.TryGetValue(DestsName, out PdfObject? destinationTree))
+                PdfNameTree.ReadDestinations(document, destinationTree, result);
+        }
+        catch (Exception error) when (PdfReaderDamage.Is(error))
+        {
+        }
+        try
+        {
+            if (catalog.TryGetValue(DestsName, out PdfObject? legacyValue)
+                && Resolve(document, legacyValue, "The catalog /Dests value") is PdfDictionary legacy)
+                foreach ((PdfName key, PdfObject value) in legacy)
+                    result.TryAdd(key.ValueAsLatin1(), value);
+        }
+        catch (Exception error) when (PdfReaderDamage.Is(error))
+        {
+        }
         return result;
     }
 
@@ -147,37 +186,56 @@ public static class PdfBookmarkReader
         int? pageIndex = array[0] is PdfIndirectReference pageReference
             && pages.TryGetValue((pageReference.ObjectNumber, pageReference.Generation), out int found)
                 ? found : null;
-        PdfName kind = Resolve(document, array[1], "A destination view type") as PdfName
-            ?? throw new InvalidOperationException("A destination view type is not a name.");
-        double?[] values = [.. array.Skip(2).Select(value => OptionalNumber(document, value))];
-        PdfDestination destination = kind.ValueAsLatin1() switch
+        // A malformed view loses only the view: the item keeps its page and the rest of the outline stays readable.
+        return (pageIndex, named, ReadView(document, array));
+    }
+
+    private static PdfDestination? ReadView(PdfDocument document, PdfArray array)
+    {
+        try
         {
-            // ISO 32000 defines an /XYZ zoom of zero the same way as null: retain the
-            // viewer's current zoom. Typst emits the explicit zero form. Normalize it
-            // before constructing the authoring model, whose non-null zoom is positive.
-            "XYZ" when values.Length == 3 => PdfDestination.At(
-                values[0], values[1], values[2] == 0 ? null : values[2]),
-            "Fit" when values.Length == 0 => PdfDestination.FitPage(),
-            "FitH" when values.Length == 1 => PdfDestination.FitWidth(values[0]),
-            "FitV" when values.Length == 1 => PdfDestination.FitHeight(values[0]),
-            "FitR" when values is [double left, double bottom, double right, double top] =>
-                PdfDestination.FitRectangle(left, bottom, right, top),
-            "FitB" when values.Length == 0 => PdfDestination.FitBoundingBox(),
-            "FitBH" when values.Length == 1 => PdfDestination.FitBoundingBoxWidth(values[0]),
-            "FitBV" when values.Length == 1 => PdfDestination.FitBoundingBoxHeight(values[0]),
-            _ => throw new InvalidOperationException("A bookmark destination has an invalid view array.")
-        };
-        return (pageIndex, named, destination);
+            if (Resolve(document, array[1], "A destination view type") is not PdfName kind) return null;
+            double?[] values = [.. array.Skip(2).Select(value => OptionalNumber(document, value))];
+            return kind.ValueAsLatin1() switch
+            {
+                // ISO 32000 defines an /XYZ zoom of zero the same way as null: retain the
+                // viewer's current zoom. Typst emits the explicit zero form. Normalize it
+                // before constructing the authoring model, whose non-null zoom is positive.
+                "XYZ" when values.Length == 3 => PdfDestination.At(
+                    values[0], values[1], values[2] > 0 ? values[2] : null),
+                "Fit" when values.Length == 0 => PdfDestination.FitPage(),
+                "FitH" when values.Length == 1 => PdfDestination.FitWidth(values[0]),
+                "FitV" when values.Length == 1 => PdfDestination.FitHeight(values[0]),
+                "FitR" when values is [double left, double bottom, double right, double top]
+                    && right > left && top > bottom => PdfDestination.FitRectangle(left, bottom, right, top),
+                "FitB" when values.Length == 0 => PdfDestination.FitBoundingBox(),
+                "FitBH" when values.Length == 1 => PdfDestination.FitBoundingBoxWidth(values[0]),
+                "FitBV" when values.Length == 1 => PdfDestination.FitBoundingBoxHeight(values[0]),
+                _ => null
+            };
+        }
+        catch (Exception error) when (PdfReaderDamage.Is(error))
+        {
+            return null;
+        }
     }
 
     private static PdfRgbColor? ReadColor(PdfDocument document, PdfDictionary item)
     {
         if (!item.TryGetValue(ColorName, out PdfObject? value)) return null;
-        PdfArray array = Resolve(document, value, "A bookmark /C value") as PdfArray
-            ?? throw new InvalidOperationException("A bookmark /C value is not an array.");
-        if (array.Count != 3)
-            throw new InvalidOperationException("A bookmark /C value does not contain three components.");
-        return new PdfRgbColor(Number(document, array[0]), Number(document, array[1]), Number(document, array[2]));
+        try
+        {
+            PdfArray array = Resolve(document, value, "A bookmark /C value") as PdfArray
+                ?? throw new InvalidOperationException("A bookmark /C value is not an array.");
+            if (array.Count != 3)
+                throw new InvalidOperationException("A bookmark /C value does not contain three components.");
+            return new PdfRgbColor(Number(document, array[0]), Number(document, array[1]), Number(document, array[2]));
+        }
+        catch (Exception error) when (PdfReaderDamage.Is(error))
+        {
+            // An out-of-spec color loses the color, not the outline.
+            return null;
+        }
     }
 
     private static long Integer(PdfDocument document, PdfDictionary dictionary, PdfName key,

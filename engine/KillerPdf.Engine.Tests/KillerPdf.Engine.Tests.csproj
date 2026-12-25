@@ -24,4 +24,14 @@
     <ProjectReference Include="..\KillerPdf.Engine\KillerPdf.Engine.csproj" />
   </ItemGroup>
 
+  <!-- Fork: these need upstream's CoreJ2K test encoder or ONNX Runtime, which this fork does not carry. -->
+  <ItemGroup>
+    <Compile Remove="Filters\PdfJpeg2000MemoryTests.cs" />
+    <Compile Remove="Filters\PdfJpeg2000TileTests.cs" />
+    <Compile Remove="Rendering\PdfGhostscriptJpxCompatibilityTests.cs" />
+    <Compile Remove="Rendering\PdfPageRendererTests.cs" />
+    <Compile Remove="Documents\PdfOnnxOcrLineSessionTests.cs" />
+    <Compile Remove="Documents\PdfOcrProviderSelectorTests.cs" />
+  </ItemGroup>
+
 </Project>

@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
@@ -6,6 +7,7 @@ using KillerPdf.Engine.Documents;
 using KillerPdf.Engine.Filters;
 using KillerPdf.Engine.Fonts;
 using KillerPdf.Engine.Objects;
+using KillerPdf.Engine.Parsing;
 using KillerPdf.Engine.Security;
 using KillerPdf.Engine.Signing;
 using KillerPdf.Engine.Syntax;
@@ -16,6 +18,10 @@ namespace KillerPdf.Engine.Editing;
 /// <summary>Edits an existing document's pages through a byte-preserving incremental revision.</summary>
 public sealed class PdfIncrementalPageEditor
 {
+    /// <summary>After a build, the fields that share a name with one that took the new value and could
+    /// not take it themselves, so each kept what it held.</summary>
+    public IReadOnlyCollection<string> FieldsThatKeptTheirValue { get; private set; } = [];
+
     private static readonly PdfName PagesName = Name("Pages");
     private static readonly PdfName ParentName = Name("Parent");
     private static readonly PdfName RotateName = Name("Rotate");
@@ -91,10 +97,12 @@ public sealed class PdfIncrementalPageEditor
     private static readonly PdfName FieldFlagsName = Name("Ff");
     private static readonly PdfName TextFieldName = Name("Tx");
     private static readonly PdfName RectangleName = Name("Rect");
+    private static readonly PdfName AnnotationFlagsName = Name("F");
     private static readonly PdfName AppearanceCharacteristicsName = Name("MK");
     private static readonly PdfName BorderStyleName = Name("BS");
     private static readonly PdfName MaximumLengthName = Name("MaxLen");
     private static readonly PdfName RichValueName = Name("RV");
+    private static readonly PdfName DefaultStyleName = Name("DS");
     private static readonly PdfName ChoiceFieldName = Name("Ch");
     private static readonly PdfName OptionsName = Name("Opt");
     private static readonly PdfName SelectedIndexesName = Name("I");
@@ -102,12 +110,15 @@ public sealed class PdfIncrementalPageEditor
     private static readonly PdfName DefaultValueName = Name("DV");
     private static readonly PdfName TooltipName = Name("TU");
     private static readonly PdfName MappingName = Name("TM");
+    private static readonly PdfName ActionName = Name("A");
+    private static readonly PdfName AdditionalActionsName = Name("AA");
     private static readonly PdfName KidsName = Name("Kids");
     private static readonly PdfName NamesName = Name("Names");
     private static readonly PdfName DestsName = Name("Dests");
     private static readonly PdfName PageLabelsName = Name("PageLabels");
     private static readonly PdfName OutlinesName = Name("Outlines");
     private static readonly PdfName EmbeddedFilesName = Name("EmbeddedFiles");
+    private static readonly PdfName JavaScriptName = Name("JavaScript");
     private static readonly PdfName AssociatedFilesName = Name("AF");
     private static readonly PdfName PageModeName = Name("PageMode");
     private static readonly PdfName PageLayoutName = Name("PageLayout");
@@ -126,6 +137,15 @@ public sealed class PdfIncrementalPageEditor
     [
         Name("Resources"), MediaBoxName, Name("CropBox"), RotateName
     ];
+    private static readonly HashSet<string> StandardContentOperators = new(StringComparer.Ordinal)
+    {
+        "b", "b*", "B", "B*", "BDC", "BI", "BMC", "BT", "BX", "c", "cm", "CS", "cs",
+        "d", "d0", "d1", "Do", "DP", "EI", "EMC", "ET", "EX", "f", "F", "f*", "G", "g",
+        "gs", "h", "i", "ID", "j", "J", "K", "k", "l", "m", "M", "MP", "n", "q", "Q",
+        "re", "RG", "rg", "ri", "s", "S", "SC", "SCN", "sc", "scn", "sh", "T*", "Tc",
+        "Td", "TD", "Tf", "Tj", "TJ", "TL", "Tm", "Tr", "Ts", "Tw", "Tz", "v", "w",
+        "W", "W*", "y", "'", "\""
+    };
 
     private readonly PdfDocument _document;
     private List<AppearanceFontResource>? _reusableAppearanceFonts;
@@ -137,6 +157,8 @@ public sealed class PdfIncrementalPageEditor
     private bool _pageGeometryChanged;
     private bool _pagePresentationChanged;
     private bool _catalogPresentationChanged;
+    // Field values alone: filling a form, which the form-filling or annotation permission allows.
+    private bool _formValuesChanged;
     private PdfPageLayout? _pageLayout;
     private PdfPageMode? _pageMode;
     private PdfViewerPreferences? _viewerPreferences;
@@ -153,16 +175,21 @@ public sealed class PdfIncrementalPageEditor
     private readonly List<PendingPageLabel> _pageLabels = [];
     private bool _clearPageLabels;
     private readonly List<PendingAttachment> _attachments = [];
+    // Name-tree keys, which are byte strings, so "A.txt" and "a.txt" are different attachments.
     private readonly HashSet<string> _removedAttachments =
-        new(StringComparer.OrdinalIgnoreCase);
+        new(StringComparer.Ordinal);
     private bool _removeCatalogAssociatedFiles;
+    private bool _clearDocumentJavaScript;
     private readonly List<PendingBookmark> _bookmarks = [];
     private bool _clearOutlines;
+    private bool _dropTargetOutline;
     private PendingOutputIntent? _outputIntent;
     private bool _clearOutputIntents;
     private PdfDocumentMetadata? _metadata;
+    private string? _documentLanguage;
     private bool _clearMetadata;
     private bool _allowUntaggedPageImports;
+    private bool _contentKeepsStructure;
     private readonly Dictionary<string, bool> _checkBoxValues =
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, string?> _radioButtonValues =
@@ -175,18 +202,35 @@ public sealed class PdfIncrementalPageEditor
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, PdfFormFieldMetadata?> _fieldMetadataChanges =
         new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PendingCommonFieldFlags> _fieldFlagChanges =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PendingTextFieldBehavior> _textFieldBehaviorChanges =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PendingChoiceFieldBehavior> _choiceFieldBehaviorChanges =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PendingTextFieldAppearance> _textFieldAppearanceChanges =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _fieldNameChanges =
+        new(StringComparer.Ordinal);
+    private readonly HashSet<string> _clearedFieldActions = new(StringComparer.Ordinal);
+    private string[]? _formCalculationOrder;
     private readonly Dictionary<(int ObjectNumber, int Generation), PendingWidgetRectangle>
         _widgetRectangleChanges = [];
+    private readonly Dictionary<(int ObjectNumber, int Generation), PdfFormFieldVisibility>
+        _widgetVisibilityChanges = [];
     private readonly Dictionary<string, PendingFieldDefaultValue> _fieldDefaultChanges =
         new(StringComparer.Ordinal);
     private readonly HashSet<string> _removedFormFields = new(StringComparer.Ordinal);
     private readonly HashSet<(int ObjectNumber, int Generation)>
         _removedTaggedWidgets = [];
     private bool _removeAcroForm;
+    private bool _removeXfa;
     private PdfObject? _replacementAcroForm;
     private readonly List<PendingAuthoredForm> _authoredForms = [];
     private PdfVersion? _minimumFeatureVersion;
     private int _nextImportBatchId;
+    private readonly Dictionary<PdfObjectGraphImporter, ImportedForm> _importedForms = [];
+    private readonly List<(PdfIndirectReference Widget, PageState Page)> _movedWidgets = [];
 
     /// <summary>Initializes a byte-preserving page editor for an opened document.</summary>
     public PdfIncrementalPageEditor(PdfDocument document)
@@ -199,6 +243,18 @@ public sealed class PdfIncrementalPageEditor
     /// <summary>Gets the number of pages in the pending edited page sequence.</summary>
     public int PageCount => _pages.Count;
 
+    /// <summary>
+    /// The imported document the latest build failed on, or null when it did not fail or the
+    /// failure could not be traced to one imported document.
+    /// </summary>
+    public PdfDocument? FailedImportSource { get; private set; }
+
+    /// <summary>
+    /// True when the latest build failed on the edited document's own bookmarks. A build that failed on
+    /// the bookmarks of an imported document names that document in <see cref="FailedImportSource"/>.
+    /// </summary>
+    public bool FailedBookmarksInTarget { get; private set; }
+
     /// <summary>Sets an existing checkbox field to its on or off appearance state.</summary>
     public PdfIncrementalPageEditor SetCheckBoxValue(string fieldName, bool isChecked)
     {
@@ -209,7 +265,7 @@ public sealed class PdfIncrementalPageEditor
         _choiceFieldValues.Remove(fieldName);
         _resetFieldValues.Remove(fieldName);
         _checkBoxValues[fieldName] = isChecked;
-        _catalogPresentationChanged = true;
+        _formValuesChanged = true;
         return this;
     }
 
@@ -227,7 +283,7 @@ public sealed class PdfIncrementalPageEditor
         _choiceFieldValues.Remove(fieldName);
         _resetFieldValues.Remove(fieldName);
         _radioButtonValues[fieldName] = selectedValue;
-        _catalogPresentationChanged = true;
+        _formValuesChanged = true;
         return this;
     }
 
@@ -246,8 +302,8 @@ public sealed class PdfIncrementalPageEditor
         _choiceFieldValues.Remove(fieldName);
         _resetFieldValues.Remove(fieldName);
         _textFieldValues[fieldName] = new PendingTextFieldValue(
-            value, embeddedFont, fontSize, false, null);
-        _catalogPresentationChanged = true;
+            value, embeddedFont, fontSize, false, null, null);
+        _formValuesChanged = true;
         return this;
     }
 
@@ -261,6 +317,110 @@ public sealed class PdfIncrementalPageEditor
         {
             HasBackgroundColor = true,
             BackgroundColor = backgroundColor
+        };
+        return this;
+    }
+
+    /// <summary>
+    /// Changes a text field's font size and regenerates its appearance around the value it holds. No value
+    /// is sent, so fields that repeat the name each keep their own. The callback gives the font for a
+    /// value the standard fonts cannot show.
+    /// </summary>
+    public PdfIncrementalPageEditor SetTextFieldFontSize(
+        string fieldName, double fontSize, Func<string, TrueTypeFont?>? fontForValue = null)
+    {
+        SetTextFieldValue(fieldName, string.Empty, null, fontSize);
+        _textFieldValues[fieldName] = _textFieldValues[fieldName] with
+        {
+            KeepsItsValue = true,
+            FontForValue = fontForValue
+        };
+        return this;
+    }
+
+    /// <summary>
+    /// Changes a text field's background color and regenerates its appearance around the value it holds.
+    /// No value is sent, so fields that repeat the name each keep their own.
+    /// </summary>
+    public PdfIncrementalPageEditor SetTextFieldBackground(
+        string fieldName, PdfRgbColor? backgroundColor, double? fontSize = null,
+        Func<string, TrueTypeFont?>? fontForValue = null)
+    {
+        SetTextFieldBackgroundColor(fieldName, string.Empty, backgroundColor, fontSize: fontSize);
+        _textFieldValues[fieldName] = _textFieldValues[fieldName] with
+        {
+            KeepsItsValue = true,
+            FontForValue = fontForValue
+        };
+        return this;
+    }
+
+    /// <summary>
+    /// Changes a text field's border color, width and style and regenerates its appearance around the value
+    /// it holds. A null color or a zero width draws no border. The field's background, text color and value
+    /// stay its own, so fields that repeat the name each keep theirs. A dashed border with no pattern uses 3.
+    /// </summary>
+    public PdfIncrementalPageEditor SetTextFieldBorder(
+        string fieldName, PdfRgbColor? borderColor, double borderWidth,
+        PdfFormFieldBorderStyle borderStyle, IReadOnlyList<double>? dashPattern = null,
+        double? fontSize = null, Func<string, TrueTypeFont?>? fontForValue = null)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+            throw new ArgumentException("The form field name cannot be empty.", nameof(fieldName));
+        if (!double.IsFinite(borderWidth) || borderWidth < 0)
+            throw new ArgumentOutOfRangeException(nameof(borderWidth));
+        if (dashPattern is not null && (dashPattern.Count == 0
+            || dashPattern.Any(length => !double.IsFinite(length) || length <= 0)))
+            throw new ArgumentOutOfRangeException(nameof(dashPattern));
+        if (!_textFieldValues.TryGetValue(fieldName, out PendingTextFieldValue? pending))
+        {
+            SetTextFieldValue(fieldName, string.Empty, null, fontSize);
+            pending = _textFieldValues[fieldName] with { KeepsItsValue = true, FontForValue = fontForValue };
+        }
+        else
+        {
+            // A value already waiting for this name gets the font the callback gives it, the way the text style call does.
+            pending = pending with
+            {
+                FontSize = fontSize ?? pending.FontSize,
+                EmbeddedFont = pending.EmbeddedFont ?? (pending.KeepsItsValue ? null : fontForValue?.Invoke(pending.Value)),
+                FontForValue = fontForValue ?? pending.FontForValue
+            };
+        }
+        _textFieldValues[fieldName] = pending with
+        {
+            Border = new PendingTextFieldBorder(borderColor, borderWidth, borderStyle,
+                borderStyle == PdfFormFieldBorderStyle.Dashed ? dashPattern ?? [3] : null)
+        };
+        return this;
+    }
+
+    /// <summary>
+    /// Gives a text field its own text font, color, underline and strikethrough and regenerates its
+    /// appearance. The callback gives the font to embed for the value a field shows (null keeps the
+    /// standard font); the color also goes into the field's /DA, and the decorations into its /DS as
+    /// CSS text-decoration. A null keeps the field's own. It joins a value or size already set for the
+    /// name in this editor, or else each field that repeats the name keeps its own value.
+    /// </summary>
+    public PdfIncrementalPageEditor SetTextFieldTextStyle(
+        string fieldName, Func<string, TrueTypeFont?>? fontForValue, PdfRgbColor? textColor,
+        bool? underline = null, bool? strikeThrough = null)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+            throw new ArgumentException("The form field name cannot be empty.", nameof(fieldName));
+        if (!_textFieldValues.TryGetValue(fieldName, out PendingTextFieldValue? pending))
+        {
+            SetTextFieldValue(fieldName, string.Empty);
+            pending = _textFieldValues[fieldName] with { KeepsItsValue = true };
+        }
+        _textFieldValues[fieldName] = pending with
+        {
+            EmbeddedFont = (pending.KeepsItsValue ? null : fontForValue?.Invoke(pending.Value))
+                ?? pending.EmbeddedFont,
+            FontForValue = fontForValue ?? pending.FontForValue,
+            TextColor = textColor ?? pending.TextColor,
+            Underline = underline ?? pending.Underline,
+            StrikeThrough = strikeThrough ?? pending.StrikeThrough
         };
         return this;
     }
@@ -292,7 +452,15 @@ public sealed class PdfIncrementalPageEditor
         _resetFieldValues.Remove(fieldName);
         _choiceFieldValues[fieldName] = new PendingChoiceFieldValue(
             values, embeddedFont, AllowEmptySingle: false);
-        _catalogPresentationChanged = true;
+        _formValuesChanged = true;
+        return this;
+    }
+
+    /// <summary>Leaves an existing combo box or list box with nothing selected.</summary>
+    public PdfIncrementalPageEditor ClearChoiceFieldValue(string fieldName)
+    {
+        SetChoiceFieldValues(fieldName, []);
+        _choiceFieldValues[fieldName] = new PendingChoiceFieldValue([], null, AllowEmptySingle: true);
         return this;
     }
 
@@ -306,8 +474,9 @@ public sealed class PdfIncrementalPageEditor
         _radioButtonValues.Remove(fieldName);
         _textFieldValues.Remove(fieldName);
         _choiceFieldValues.Remove(fieldName);
+        _textFieldAppearanceChanges.Remove(fieldName);
         _resetFieldValues[fieldName] = embeddedFont;
-        _catalogPresentationChanged = true;
+        _formValuesChanged = true;
         return this;
     }
 
@@ -322,6 +491,110 @@ public sealed class PdfIncrementalPageEditor
         if (metadata?.MappingName is not null && string.IsNullOrWhiteSpace(metadata.MappingName))
             throw new ArgumentException("A field mapping name cannot be empty.", nameof(metadata));
         _fieldMetadataChanges[fieldName] = metadata;
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Changes an existing text field's visual style without changing its value.</summary>
+    public PdfIncrementalPageEditor SetTextFieldAppearance(
+        string fieldName, PdfFormFieldAppearanceStyle appearanceStyle,
+        TrueTypeFont? embeddedFont = null, double? fontSize = null)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+            throw new ArgumentException("The form field name cannot be empty.", nameof(fieldName));
+        ArgumentNullException.ThrowIfNull(appearanceStyle);
+        if (fontSize.HasValue && (!double.IsFinite(fontSize.Value) || fontSize.Value <= 0))
+            throw new ArgumentOutOfRangeException(nameof(fontSize));
+        _resetFieldValues.Remove(fieldName);
+        _textFieldAppearanceChanges[fieldName] = new PendingTextFieldAppearance(
+            appearanceStyle, embeddedFont, fontSize);
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Changes common behavior flags without disturbing field-type-specific flags.</summary>
+    public PdfIncrementalPageEditor SetFormFieldFlags(
+        string fieldName, bool readOnly, bool required, bool noExport)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+            throw new ArgumentException("The form field name cannot be empty.", nameof(fieldName));
+        _fieldFlagChanges[fieldName] = new PendingCommonFieldFlags(
+            readOnly, required, noExport);
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Changes multiline, scrolling, and alignment behavior on an existing text field.</summary>
+    public PdfIncrementalPageEditor SetTextFieldBehavior(
+        string fieldName, bool multiline, bool doNotScroll,
+        PdfTextFieldAlignment alignment)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+            throw new ArgumentException("The form field name cannot be empty.", nameof(fieldName));
+        if (!Enum.IsDefined(alignment))
+            throw new ArgumentOutOfRangeException(nameof(alignment));
+        _textFieldBehaviorChanges[fieldName] = new PendingTextFieldBehavior(
+            multiline, doNotScroll, alignment);
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Changes alignment and interaction behavior on an existing choice field.</summary>
+    public PdfIncrementalPageEditor SetChoiceFieldBehavior(
+        string fieldName, PdfTextFieldAlignment alignment,
+        bool sortOptions, bool doNotSpellCheck, bool commitOnSelectionChange)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+            throw new ArgumentException("The form field name cannot be empty.", nameof(fieldName));
+        if (!Enum.IsDefined(alignment))
+            throw new ArgumentOutOfRangeException(nameof(alignment));
+        _choiceFieldBehaviorChanges[fieldName] = new PendingChoiceFieldBehavior(
+            alignment, sortOptions, doNotSpellCheck, commitOnSelectionChange);
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Changes the partial name of an existing field while preserving its hierarchy.</summary>
+    public PdfIncrementalPageEditor RenameFormField(
+        string fieldName, string newPartialName)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+            throw new ArgumentException("The form field name cannot be empty.", nameof(fieldName));
+        if (string.IsNullOrWhiteSpace(newPartialName))
+            throw new ArgumentException("The new partial field name cannot be empty.", nameof(newPartialName));
+        if (newPartialName.Contains('.', StringComparison.Ordinal))
+            throw new ArgumentException(
+                "The new partial field name cannot contain a hierarchy separator.",
+                nameof(newPartialName));
+        _fieldNameChanges[fieldName] = newPartialName;
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Sets the order in which existing form fields are recalculated.</summary>
+    public PdfIncrementalPageEditor SetFormCalculationOrder(
+        IEnumerable<string> fieldNames)
+    {
+        ArgumentNullException.ThrowIfNull(fieldNames);
+        string[] names = [.. fieldNames];
+        if (names.Any(string.IsNullOrWhiteSpace))
+            throw new ArgumentException(
+                "Calculation-order field names cannot be empty.", nameof(fieldNames));
+        if (names.Distinct(StringComparer.Ordinal).Count() != names.Length)
+            throw new ArgumentException(
+                "Calculation-order field names must be unique.", nameof(fieldNames));
+        _formCalculationOrder = names;
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Removes activation and additional actions from an existing field and its widgets.</summary>
+    public PdfIncrementalPageEditor ClearFormFieldActions(string fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+            throw new ArgumentException(
+                "The form field name cannot be empty.", nameof(fieldName));
+        _clearedFieldActions.Add(fieldName);
         _catalogPresentationChanged = true;
         return this;
     }
@@ -412,8 +685,36 @@ public sealed class PdfIncrementalPageEditor
         _choiceFieldValues.Remove(fieldName);
         _resetFieldValues.Remove(fieldName);
         _fieldMetadataChanges.Remove(fieldName);
+        _fieldFlagChanges.Remove(fieldName);
+        _textFieldBehaviorChanges.Remove(fieldName);
+        _choiceFieldBehaviorChanges.Remove(fieldName);
+        _textFieldAppearanceChanges.Remove(fieldName);
+        _fieldNameChanges.Remove(fieldName);
         _fieldDefaultChanges.Remove(fieldName);
         _removedFormFields.Add(fieldName);
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Removes the XFA package while preserving ordinary AcroForm fields.</summary>
+    public PdfIncrementalPageEditor RemoveXfa()
+    {
+        if (!_tree.Catalog.ContainsKey(AcroFormName))
+            throw new InvalidOperationException("The document has no AcroForm dictionary.");
+        _removeXfa = true;
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Changes the screen and print visibility of one indirect AcroForm widget.</summary>
+    public PdfIncrementalPageEditor SetFormWidgetVisibility(
+        int objectNumber, int generation, PdfFormFieldVisibility visibility)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(objectNumber);
+        ArgumentOutOfRangeException.ThrowIfNegative(generation);
+        if (!Enum.IsDefined(visibility))
+            throw new ArgumentOutOfRangeException(nameof(visibility));
+        _widgetVisibilityChanges[(objectNumber, generation)] = visibility;
         _catalogPresentationChanged = true;
         return this;
     }
@@ -472,6 +773,16 @@ public sealed class PdfIncrementalPageEditor
         _authoredForms.Add(new PendingAuthoredForm(
             [.. pageIndexes.Select(index => _pages[index])],
             PdfDocument.Open(authored)));
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    internal PdfIncrementalPageEditor AddAuthoredFields(PdfDocument document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        if (PdfPageTree.Read(document).Pages.Count != _pages.Count)
+            throw new ArgumentException("Authored form pages must match the destination pages.", nameof(document));
+        _authoredForms.Add(new PendingAuthoredForm([.. _pages], document));
         _catalogPresentationChanged = true;
         return this;
     }
@@ -803,6 +1114,15 @@ public sealed class PdfIncrementalPageEditor
         return this;
     }
 
+    private static readonly string[] PreservableInfoKeys =
+    [
+        "Title", "Author", "Subject", "Keywords", "Creator", "Producer",
+        "CreationDate", "ModDate", "Trapped", "Lang"
+    ];
+
+    private bool PreservesInfoKey(string key) =>
+        _metadata is not null && _metadata.PreservedInfoKeys.Contains(key, StringComparer.Ordinal);
+
     /// <summary>Replaces document information and descriptive XMP metadata.</summary>
     public PdfIncrementalPageEditor SetMetadata(PdfDocumentMetadata metadata)
     {
@@ -812,7 +1132,13 @@ public sealed class PdfIncrementalPageEditor
             throw new ArgumentException(
                 "The document language is not a valid BCP 47 language tag.",
                 nameof(metadata));
+        foreach (string key in metadata.PreservedInfoKeys)
+            if (!PreservableInfoKeys.Contains(key, StringComparer.Ordinal))
+                throw new ArgumentException(
+                    $"'{key}' is not a descriptive metadata entry that can be preserved.",
+                    nameof(metadata));
         _metadata = metadata;
+        _documentLanguage = null;
         _clearMetadata = false;
         _catalogPresentationChanged = true;
         RequireVersion(new PdfVersion(1, 4));
@@ -827,6 +1153,7 @@ public sealed class PdfIncrementalPageEditor
             throw new InvalidOperationException(
                 "PDF/A-4 and PDF/UA-2 documents must retain their conformance metadata.");
         _metadata = null;
+        _documentLanguage = null;
         _clearMetadata = true;
         _catalogPresentationChanged = true;
         return this;
@@ -1067,9 +1394,22 @@ public sealed class PdfIncrementalPageEditor
         string? description = null,
         PdfAssociatedFileRelationship relationship =
             PdfAssociatedFileRelationship.Data,
-        DateTimeOffset? modificationDate = null)
+        DateTimeOffset? modificationDate = null,
+        DateTimeOffset? creationDate = null) =>
+        AddAttachmentCore(fileName, data, mimeType, description, relationship,
+            modificationDate, creationDate, originalKey: null, key: null);
+
+    // originalKey is the name-tree key of the file this one replaces, so its specification is carried
+    // over. key is the name-tree key to store it under, or null to use the file name. A name or a type
+    // is checked only where the edit sets it, so a file whose existing value would be refused can still
+    // have another field changed.
+    private PdfIncrementalPageEditor AddAttachmentCore(
+        string fileName, ReadOnlyMemory<byte> data, string mimeType, string? description,
+        PdfAssociatedFileRelationship relationship, DateTimeOffset? modificationDate,
+        DateTimeOffset? creationDate, string? originalKey, string? key,
+        bool checksName = true, bool checksType = true)
     {
-        PdfAttachmentFactory.Validate(fileName, mimeType, relationship);
+        ValidateAttachment(fileName, mimeType, relationship, checksName, checksType);
         (bool pdfA4, string? pdfA4Conformance, bool pdfUa2) =
             ReadDocumentConformance();
         if (pdfA4 && pdfA4Conformance is not ("F" or "E"))
@@ -1078,20 +1418,32 @@ public sealed class PdfIncrementalPageEditor
         if (pdfUa2 && string.IsNullOrWhiteSpace(description))
             throw new InvalidOperationException(
                 "PDF/UA-2 embedded files require descriptive file-specification metadata.");
-        if (_attachments.Any(attachment => string.Equals(
-                attachment.FileName, fileName,
-                StringComparison.OrdinalIgnoreCase)))
+        if (_attachments.Any(attachment => key is null
+                ? string.Equals(attachment.FileName, fileName,
+                    StringComparison.OrdinalIgnoreCase)
+                : string.Equals(attachment.Key ?? attachment.FileName, key,
+                    StringComparison.Ordinal)))
             throw new ArgumentException(
                 "Attachment file names must be unique.", nameof(fileName));
         _attachments.Add(new PendingAttachment(
             fileName, data.ToArray(), mimeType, description,
-            relationship, modificationDate));
+            relationship, modificationDate, creationDate, originalKey, key));
         _catalogPresentationChanged = true;
         RequireVersion(PdfVersion.Pdf20);
         return this;
     }
 
-    /// <summary>Removes an embedded file and its catalog association by file name.</summary>
+    private static void ValidateAttachment(
+        string fileName, string mimeType, PdfAssociatedFileRelationship relationship,
+        bool checksName, bool checksType) =>
+        PdfAttachmentFactory.Validate(
+            checksName ? fileName : "attachment",
+            checksType ? mimeType : "application/octet-stream", relationship);
+
+    /// <summary>
+    /// Removes an embedded file and its catalog association by the name the reader lists, or by its
+    /// name-tree key when no listed name matches. A name that several files share is refused.
+    /// </summary>
     public PdfIncrementalPageEditor RemoveAttachment(string fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName))
@@ -1104,29 +1456,259 @@ public sealed class PdfIncrementalPageEditor
             _catalogPresentationChanged = true;
             return this;
         }
-        if (_removedAttachments.Contains(fileName))
+        string key = ResolveAttachmentKey(fileName);
+        if (!_removedAttachments.Add(key))
             throw new ArgumentException(
                 $"Attachment '{fileName}' is already scheduled for removal.",
                 nameof(fileName));
-        bool exists = false;
-        if (_tree.Catalog.TryGetValue(NamesName, out PdfObject? namesValue))
-        {
-            PdfDictionary names = ResolveDictionary(
-                _document, namesValue, "The catalog /Names value");
-            if (names.TryGetValue(EmbeddedFilesName,
-                    out PdfObject? embeddedFiles))
-                exists = PdfNameTree.Read(_document, embeddedFiles).Any(entry =>
-                    string.Equals(PdfUnicodeEncoding.DecodeTextString(
-                            entry.Key.Bytes.Span, "An embedded-file name"),
-                        fileName, StringComparison.OrdinalIgnoreCase));
-        }
-        if (!exists)
-            throw new ArgumentException(
-                $"The document has no attachment named '{fileName}'.",
-                nameof(fileName));
-        _removedAttachments.Add(fileName);
         _catalogPresentationChanged = true;
         return this;
+    }
+
+    /// <summary>
+    /// Removes the embedded file stored under one name-tree key, and its catalog association.
+    /// Keys are matched exactly, so this removes that file even when other files share its listed name.
+    /// </summary>
+    public PdfIncrementalPageEditor RemoveAttachmentByKey(string key)
+    {
+        // A name tree can hold a blank key, so any key that exists is accepted, as ReadAttachmentAtKey does.
+        ArgumentNullException.ThrowIfNull(key);
+        if (_attachments.RemoveAll(value => string.Equals(
+                value.Key ?? value.FileName, key, StringComparison.Ordinal)) > 0)
+        {
+            _catalogPresentationChanged = true;
+            return this;
+        }
+        IReadOnlyList<PdfAttachmentTreeEntry> tree = ReadAttachmentTree();
+        int found = PdfAttachmentReader.FindAttachmentKey(tree, key);
+        if (found < 0)
+            throw new ArgumentException(
+                $"The document has no attachment stored under '{PdfAttachmentReader.KeyText(key)}'.", nameof(key));
+        key = tree[found].Identity;
+        if (!_removedAttachments.Add(key))
+            throw new ArgumentException(
+                $"Attachment '{PdfAttachmentReader.KeyText(key)}' is already scheduled for removal.", nameof(key));
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    // The embedded-files tree with each entry's attachment key, which stays unique when keys repeat (#455).
+    private IReadOnlyList<PdfAttachmentTreeEntry> ReadAttachmentTree()
+    {
+        if (!_tree.Catalog.TryGetValue(NamesName, out PdfObject? namesValue)) return [];
+        PdfDictionary names = ResolveDictionary(
+            _document, namesValue, "The catalog /Names value");
+        if (!names.TryGetValue(EmbeddedFilesName, out PdfObject? embeddedFiles)) return [];
+        return PdfAttachmentReader.ReadTree(_document, embeddedFiles);
+    }
+
+    // A listed name is not an identity: keys and listed names differ in files written by PDFBox and
+    // LaTeX, and two files can list the same name. The name a caller gives is matched against the
+    // listed names first, exactly and then ignoring case, and must pick one file. Only when no listed
+    // name matches is it taken as a key. The result is always an attachment key.
+    private string ResolveAttachmentKey(string fileName)
+    {
+        PdfAttachmentInfo[] attachments = [.. PdfAttachmentReader.Read(_document)];
+        foreach (StringComparison comparison in
+            new[] { StringComparison.Ordinal, StringComparison.OrdinalIgnoreCase })
+        {
+            string[] listed = [.. attachments
+                .Where(item => string.Equals(item.FileName, fileName, comparison))
+                .Select(item => item.AttachmentKey!)];
+            if (listed.Length > 1)
+                throw new ArgumentException(
+                    $"Several attachments are named {fileName}.", nameof(fileName));
+            if (listed.Length == 1) return listed[0];
+        }
+        foreach (StringComparison comparison in
+            new[] { StringComparison.Ordinal, StringComparison.OrdinalIgnoreCase })
+        {
+            string[] keyed = [.. attachments
+                .Where(item => string.Equals(item.NameTreeKey, fileName, comparison))
+                .Select(item => item.AttachmentKey!)];
+            if (keyed.Length > 1)
+                throw new ArgumentException(
+                    $"Several attachments are named {fileName}.", nameof(fileName));
+            if (keyed.Length == 1) return keyed[0];
+        }
+        throw new ArgumentException(
+            $"The document has no attachment named '{fileName}'.", nameof(fileName));
+    }
+
+    private PdfAttachmentInfo ReadAttachmentAtKey(string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        // The reader lists the tree in order, one item per entry, so the entry's place is the item's.
+        int found = PdfAttachmentReader.FindAttachmentKey(ReadAttachmentTree(), key);
+        return found >= 0 ? PdfAttachmentReader.Read(_document)[found]
+            : throw new ArgumentException(
+                $"The document has no attachment stored under '{PdfAttachmentReader.KeyText(key)}'.", nameof(key));
+    }
+
+    // Replaces the file stored under the key of attachment. A rename gives the file a new key, the new
+    // name or newKey when another file already holds that name; every other edit keeps the key, so a
+    // file whose key is another file's listed name stays out of that file's way. Only a rename checks
+    // the name and only a type change checks the type.
+    private PdfIncrementalPageEditor RewriteAttachment(
+        PdfAttachmentInfo attachment, string fileName, ReadOnlyMemory<byte> data,
+        string mimeType, string? description, PdfAssociatedFileRelationship relationship,
+        DateTimeOffset? modificationDate, bool renames, string? newKey = null, bool changesType = false)
+    {
+        string key = attachment.AttachmentKey!;
+        if (_removedAttachments.Contains(key))
+            throw new ArgumentException(
+                $"Attachment '{PdfAttachmentReader.KeyText(key)}' is already scheduled for removal.", nameof(attachment));
+        AddAttachmentCore(fileName, data, mimeType, description, relationship,
+            modificationDate, attachment.CreationDate,
+            originalKey: key, key: renames ? newKey : key,
+            checksName: renames, checksType: changesType);
+        _removedAttachments.Add(key);
+        return this;
+    }
+
+    /// <summary>Sets only the catalog's primary language without replacing other metadata.</summary>
+    public PdfIncrementalPageEditor SetDocumentLanguage(string language)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(language);
+        if (!PdfLanguageTag.IsValid(language))
+            throw new ArgumentException(
+                "The document language is not a valid BCP 47 language tag.", nameof(language));
+        _documentLanguage = language;
+        _catalogPresentationChanged = true;
+        RequireVersion(new PdfVersion(1, 4));
+        return this;
+    }
+
+    /// <summary>Removes the document-level JavaScript name tree.</summary>
+    public PdfIncrementalPageEditor ClearDocumentJavaScript()
+    {
+        _clearDocumentJavaScript = true;
+        _catalogPresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>Renames an embedded file while preserving its payload and metadata.</summary>
+    public PdfIncrementalPageEditor RenameAttachment(string fileName, string newFileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            throw new ArgumentException(
+                "An attachment file name is required.", nameof(fileName));
+        return RenameAttachmentByKey(ResolveAttachmentKey(fileName), newFileName);
+    }
+
+    /// <summary>Renames the embedded file stored under one name-tree key. The new name becomes its key.</summary>
+    public PdfIncrementalPageEditor RenameAttachmentByKey(string key, string newFileName)
+    {
+        ArgumentNullException.ThrowIfNull(newFileName);
+        return EditAttachmentByKey(key, newFileName);
+    }
+
+    /// <summary>
+    /// Changes a rename, the description and the type or relationship of the embedded file stored under
+    /// one name-tree key in a single rewrite. Every rewrite copies the payload into the output again, so
+    /// a row with several changed fields is edited here and not one field at a time. A null name, type or
+    /// relationship keeps the file's own value, and the description changes only when
+    /// <paramref name="setDescription"/> is true, where a null description clears it.
+    /// </summary>
+    public PdfIncrementalPageEditor EditAttachmentByKey(
+        string key, string? newFileName = null, string? mimeType = null,
+        PdfAssociatedFileRelationship? relationship = null,
+        bool setDescription = false, string? description = null)
+    {
+        PdfAttachmentInfo attachment = ReadAttachmentAtKey(key);
+        bool renames = newFileName is not null;
+        string? newKey = null;
+        if (newFileName is not null)
+        {
+            if (PdfAttachmentReader.Read(_document).Any(item =>
+                    !string.Equals(item.AttachmentKey, attachment.AttachmentKey, StringComparison.Ordinal)
+                    && string.Equals(item.FileName, newFileName, StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException(
+                    $"The document already has an attachment named '{newFileName}'.",
+                    nameof(newFileName));
+            newKey = UniqueKeyForRename(newFileName, attachment.AttachmentKey!);
+        }
+        return RewriteAttachment(attachment, newFileName ?? attachment.FileName, attachment.Data,
+            mimeType ?? attachment.MimeType, setDescription ? description : attachment.Description,
+            relationship ?? attachment.Relationship, attachment.ModificationDate,
+            renames, newKey, changesType: mimeType is not null || relationship is not null);
+    }
+
+    // A rename stores the file under its new name. When another file already holds that name as a key,
+    // which no row shows, the name the user typed stays as the listed name and the key is made unique.
+    private string? UniqueKeyForRename(string newFileName, string ownKey)
+    {
+        var taken = new HashSet<string>(
+            ReadAttachmentTree()
+                .Where(existing => !string.Equals(existing.Identity, ownKey, StringComparison.Ordinal)
+                    && !_removedAttachments.Contains(existing.Identity))
+                .Select(existing => existing.Key)
+                .Concat(_attachments.Select(pending =>
+                    PdfAttachmentReader.KeyText(pending.Key ?? pending.FileName))),
+            StringComparer.OrdinalIgnoreCase);
+        if (!taken.Contains(newFileName)) return null;
+        int dot = newFileName.LastIndexOf('.');
+        string stem = dot > 0 ? newFileName[..dot] : newFileName;
+        string extension = dot > 0 ? newFileName[dot..] : string.Empty;
+        for (int number = 2; ; number++)
+        {
+            string candidate = $"{stem}-{number}{extension}";
+            if (!taken.Contains(candidate)) return candidate;
+        }
+    }
+
+    /// <summary>Replaces an embedded file payload while preserving its name and metadata.</summary>
+    public PdfIncrementalPageEditor ReplaceAttachment(
+        string fileName, ReadOnlyMemory<byte> data,
+        DateTimeOffset? modificationDate = null)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            throw new ArgumentException(
+                "An attachment file name is required.", nameof(fileName));
+        return ReplaceAttachmentByKey(ResolveAttachmentKey(fileName), data, modificationDate);
+    }
+
+    /// <summary>Replaces the payload of the embedded file stored under one name-tree key.</summary>
+    public PdfIncrementalPageEditor ReplaceAttachmentByKey(
+        string key, ReadOnlyMemory<byte> data, DateTimeOffset? modificationDate = null)
+    {
+        PdfAttachmentInfo attachment = ReadAttachmentAtKey(key);
+        return RewriteAttachment(attachment, attachment.FileName, data,
+            attachment.MimeType, attachment.Description, attachment.Relationship,
+            modificationDate ?? attachment.ModificationDate, renames: false);
+    }
+
+    /// <summary>Changes an embedded file description while preserving its payload and metadata.</summary>
+    public PdfIncrementalPageEditor SetAttachmentDescription(
+        string fileName, string? description)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            throw new ArgumentException(
+                "An attachment file name is required.", nameof(fileName));
+        return SetAttachmentDescriptionByKey(ResolveAttachmentKey(fileName), description);
+    }
+
+    /// <summary>Changes the description of the embedded file stored under one name-tree key.</summary>
+    public PdfIncrementalPageEditor SetAttachmentDescriptionByKey(string key, string? description) =>
+        EditAttachmentByKey(key, setDescription: true, description: description);
+
+    /// <summary>Changes embedded-file type and relationship metadata while preserving its payload.</summary>
+    public PdfIncrementalPageEditor SetAttachmentClassification(
+        string fileName, string mimeType, PdfAssociatedFileRelationship relationship)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            throw new ArgumentException(
+                "An attachment file name is required.", nameof(fileName));
+        return SetAttachmentClassificationByKey(
+            ResolveAttachmentKey(fileName), mimeType, relationship);
+    }
+
+    /// <summary>Changes the type and relationship of the embedded file stored under one name-tree key.</summary>
+    public PdfIncrementalPageEditor SetAttachmentClassificationByKey(
+        string key, string mimeType, PdfAssociatedFileRelationship relationship)
+    {
+        ArgumentNullException.ThrowIfNull(mimeType);
+        return EditAttachmentByKey(key, mimeType: mimeType, relationship: relationship);
     }
 
     /// <summary>Adds a bookmark targeting a page in the edited document.</summary>
@@ -1178,12 +1760,13 @@ public sealed class PdfIncrementalPageEditor
     }
 
     /// <summary>
-    /// Allows untagged imported pages in a tagged destination when their lost structure is
-    /// intentional, such as replacing selected pages with rasterized versions.
+    /// Leaves out the edited document's own bookmarks and keeps those of imported documents, for a
+    /// document whose outline is damaged.
     /// </summary>
-    public PdfIncrementalPageEditor AllowUntaggedPageImports()
+    public PdfIncrementalPageEditor DropTargetBookmarks()
     {
-        _allowUntaggedPageImports = true;
+        _dropTargetOutline = true;
+        _catalogPresentationChanged = true;
         return this;
     }
 
@@ -1202,7 +1785,8 @@ public sealed class PdfIncrementalPageEditor
     private (bool PdfA4, string? PdfA4Conformance, bool PdfUa2)
         ReadDocumentConformance()
     {
-        if (!_tree.Catalog.TryGetValue(
+        // The packet of an unauthenticated file is ciphertext, and the edit is refused later anyway.
+        if (!_document.IsDecrypted || !_tree.Catalog.TryGetValue(
             MetadataName, out PdfObject? metadataValue))
             return (false, null, false);
         ValidateMetadataStream(
@@ -1222,9 +1806,8 @@ public sealed class PdfIncrementalPageEditor
         catch (Exception error) when (
             error is XmlException or DecoderFallbackException)
         {
-            throw new InvalidOperationException(
-                "The existing XMP metadata packet is not well-formed UTF-8 XML.",
-                error);
+            // Metadata that cannot be read does not declare PDF/A-4 or PDF/UA-2.
+            return (false, null, false);
         }
         XNamespace pdfa = "http://www.aiim.org/pdfa/ns/id/";
         XNamespace pdfua = "http://www.aiim.org/pdfua/ns/id/";
@@ -1317,7 +1900,12 @@ public sealed class PdfIncrementalPageEditor
         InsertPage(_pages.Count, width, height, content);
 
     private PdfDocument BuildTypedPage(
-        double width, double height, PdfContentStreamBuilder content)
+        double width, double height, PdfContentStreamBuilder content) =>
+        BuildTypedPages([(width, height, content)]);
+
+    // Authors pages into one document, so the fonts they share are subset once.
+    private PdfDocument BuildTypedPages(
+        IReadOnlyList<(double Width, double Height, PdfContentStreamBuilder Content)> pages)
     {
         PdfVersion effective = EffectiveVersion(_document, _tree.Catalog);
         PdfVersion[] versions =
@@ -1333,9 +1921,9 @@ public sealed class PdfIncrementalPageEditor
         {
             try
             {
-                return PdfDocument.Open(new PdfDocumentBuilder(version)
-                    .AddPage(width, height, content)
-                    .Build());
+                var builder = new PdfDocumentBuilder(version);
+                foreach (var page in pages) builder.AddPage(page.Width, page.Height, page.Content);
+                return PdfDocument.Open(builder.Build());
             }
             catch (InvalidOperationException error) when (
                 version.CompareTo(PdfVersion.Pdf20) < 0
@@ -1358,6 +1946,63 @@ public sealed class PdfIncrementalPageEditor
         PageState page = _pages[pageIndex];
         page.Content = content.ToArray();
         page.ContentUpdate = PageContentUpdate.Replace;
+        page.ReplacementResources = null;
+        _pagePresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>
+    /// Allows untagged imported pages in a tagged destination when their lost structure is
+    /// intentional, such as replacing selected pages with rasterized versions.
+    /// </summary>
+    public PdfIncrementalPageEditor AllowUntaggedPageImports()
+    {
+        _allowUntaggedPageImports = true;
+        return this;
+    }
+
+    /// <summary>
+    /// Allows page content changes in a tagged document when the caller keeps every marked-content
+    /// sequence of the original content and adds only artifacts, so the structure tree stays true.
+    /// </summary>
+    internal PdfIncrementalPageEditor KeepStructureAcrossContentChanges()
+    {
+        _contentKeepsStructure = true;
+        return this;
+    }
+
+    /// <summary>Replaces a page's content with a rewritten instruction sequence.</summary>
+    public PdfIncrementalPageEditor SetPageContent(
+        int pageIndex, IEnumerable<PdfContentInstruction> instructions) =>
+        SetPageContent(pageIndex, PdfContentStreamWriter.Write(instructions));
+
+    /// <summary>
+    /// Replaces a page's content and removes font, XObject, and color-space resources that the rewritten
+    /// standard instruction sequence no longer references.
+    /// </summary>
+    public PdfIncrementalPageEditor SetPageContentAndPruneResources(
+        int pageIndex, IEnumerable<PdfContentInstruction> instructions)
+    {
+        ValidateIndex(pageIndex, nameof(pageIndex));
+        ArgumentNullException.ThrowIfNull(instructions);
+        PdfContentInstruction[] rewritten = [.. instructions];
+        PageState page = _pages[pageIndex];
+        PdfDictionary resources = PrunePageResources(page, rewritten);
+        SetPageContent(pageIndex, rewritten);
+        page.ReplacementResources = resources;
+        return this;
+    }
+
+    // Prunes with the page's own instruction sequence and replaces only its /Resources. The content is not
+    // replaced, so there is no content update, which an existing tagged document refuses without
+    // matching structure changes.
+    internal PdfIncrementalPageEditor PrunePageResources(
+        int pageIndex, IEnumerable<PdfContentInstruction> instructions)
+    {
+        ValidateIndex(pageIndex, nameof(pageIndex));
+        ArgumentNullException.ThrowIfNull(instructions);
+        PageState page = _pages[pageIndex];
+        page.ReplacementResources = PrunePageResources(page, [.. instructions]);
         _pagePresentationChanged = true;
         return this;
     }
@@ -1389,13 +2034,86 @@ public sealed class PdfIncrementalPageEditor
         int pageIndex, double width, double height, PdfContentStreamBuilder content)
         => AppendTypedPageContent(pageIndex, width, height, content, artifact: false);
 
+    /// <summary>Appends typed content at an explicit destination-page rectangle.</summary>
+    public PdfIncrementalPageEditor AppendPageContent(
+        int pageIndex, PdfContentBounds destinationBounds,
+        PdfContentStreamBuilder content)
+    {
+        if (!double.IsFinite(destinationBounds.Left)
+            || !double.IsFinite(destinationBounds.Bottom)
+            || !double.IsFinite(destinationBounds.Right)
+            || !double.IsFinite(destinationBounds.Top)
+            || destinationBounds.Width <= 0 || destinationBounds.Height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(destinationBounds));
+        return AppendTypedPageContent(pageIndex, destinationBounds.Width,
+            destinationBounds.Height, content, artifact: false, marker: null,
+            destinationBounds.Left, destinationBounds.Bottom);
+    }
+
+    /// <summary>
+    /// Appends one source page as a Form XObject transformed into destination coordinates.
+    /// Page annotations are not copied.
+    /// </summary>
+    public PdfIncrementalPageEditor AppendImportedPageContent(
+        int pageIndex, PdfDocument source, int sourcePageIndex,
+        double a, double b, double c, double d, double e, double f,
+        PdfPageBox sourceBox = PdfPageBox.Crop)
+        => AppendImportedPageContent(pageIndex, source, sourcePageIndex,
+            a, b, c, d, e, f, sourceBox, null);
+
+    /// <summary>
+    /// Appends a rectangular source-page region as a clipped Form XObject transformed into
+    /// destination coordinates. Page annotations are not copied.
+    /// </summary>
+    public PdfIncrementalPageEditor AppendImportedPageContent(
+        int pageIndex, PdfDocument source, int sourcePageIndex,
+        double a, double b, double c, double d, double e, double f,
+        PdfContentBounds sourceBounds)
+        => AppendImportedPageContent(pageIndex, source, sourcePageIndex,
+            a, b, c, d, e, f, PdfPageBox.Crop, sourceBounds);
+
+    private PdfIncrementalPageEditor AppendImportedPageContent(
+        int pageIndex, PdfDocument source, int sourcePageIndex,
+        double a, double b, double c, double d, double e, double f,
+        PdfPageBox sourceBox, PdfContentBounds? sourceBounds)
+    {
+        ValidateIndex(pageIndex, nameof(pageIndex));
+        ArgumentNullException.ThrowIfNull(source);
+        foreach (double value in new[] { a, b, c, d, e, f })
+            if (!double.IsFinite(value))
+                throw new ArgumentOutOfRangeException(nameof(a),
+                    "An imported-page transformation must contain only finite values.");
+        if (!Enum.IsDefined(sourceBox))
+            throw new ArgumentOutOfRangeException(nameof(sourceBox));
+        if (sourceBounds is { } bounds
+            && (!double.IsFinite(bounds.Left) || !double.IsFinite(bounds.Bottom)
+                || !double.IsFinite(bounds.Right) || !double.IsFinite(bounds.Top)
+                || bounds.Right <= bounds.Left || bounds.Top <= bounds.Bottom))
+            throw new ArgumentOutOfRangeException(nameof(sourceBounds));
+        EnforceSourceCopyPermission(source);
+        PdfPageTree sourceTree = PdfPageTree.Read(source);
+        if (sourcePageIndex < 0 || sourcePageIndex >= sourceTree.Pages.Count)
+            throw new ArgumentOutOfRangeException(nameof(sourcePageIndex));
+        PdfPageTreeEntry sourcePage = sourceTree.Pages[sourcePageIndex];
+        ValidateImportablePage(source, sourcePage, allowFormWidgets: true);
+        PageState page = _pages[pageIndex];
+        if (page.Entry is null)
+            throw new InvalidOperationException(
+                "Imported content can only be appended to an existing destination page.");
+        page.TypedOverlays.Add(new TypedOverlay(
+            source, sourcePageIndex, false, null, sourceBox, sourceBounds,
+            a, b, c, d, e, f));
+        _pagePresentationChanged = true;
+        return this;
+    }
+
     /// <summary>
     /// Appends decorative content as an artifact without changing the page's logical structure.
     /// Do not use this method for semantic text replacements or other accessible content.
     /// </summary>
     public PdfIncrementalPageEditor AppendPageArtifact(
         int pageIndex, double width, double height, PdfContentStreamBuilder content)
-        => AppendTypedPageContent(pageIndex, width, height, content, artifact: true);
+        => AppendTypedPageContent(pageIndex, width, height, content, artifact: true, null);
 
     /// <summary>Appends an overlay with an accessible description, extending an existing structure tree.</summary>
     public PdfIncrementalPageEditor AppendPageDescribedContent(
@@ -1411,8 +2129,35 @@ public sealed class PdfIncrementalPageEditor
         return this;
     }
 
+    /// <summary>Whether the source document has a logical structure tree.</summary>
+    internal bool IsTagged => _tree.Catalog.ContainsKey(StructTreeRootName);
+
+    /// <summary>Appends an artifact at an explicit destination-page rectangle.</summary>
+    internal PdfIncrementalPageEditor AppendPageArtifact(
+        int pageIndex, PdfContentBounds destinationBounds, PdfContentStreamBuilder content)
+    {
+        if (!double.IsFinite(destinationBounds.Left)
+            || !double.IsFinite(destinationBounds.Bottom)
+            || !double.IsFinite(destinationBounds.Right)
+            || !double.IsFinite(destinationBounds.Top)
+            || destinationBounds.Width <= 0 || destinationBounds.Height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(destinationBounds));
+        return AppendTypedPageContent(pageIndex, destinationBounds.Width,
+            destinationBounds.Height, content, artifact: true, marker: null,
+            destinationBounds.Left, destinationBounds.Bottom);
+    }
+
+    internal PdfIncrementalPageEditor AppendPageArtifact(
+        int pageIndex, double width, double height, PdfContentStreamBuilder content,
+        string marker)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(marker);
+        return AppendTypedPageContent(pageIndex, width, height, content, artifact: true, marker);
+    }
+
     private PdfIncrementalPageEditor AppendTypedPageContent(
-        int pageIndex, double width, double height, PdfContentStreamBuilder content, bool artifact)
+        int pageIndex, double width, double height, PdfContentStreamBuilder content, bool artifact,
+        string? marker = null, double x = 0, double y = 0)
     {
         ValidateIndex(pageIndex, nameof(pageIndex));
         ValidatePositiveFinite(width, nameof(width));
@@ -1425,7 +2170,48 @@ public sealed class PdfIncrementalPageEditor
         if (page.Entry is null)
             throw new InvalidOperationException(
                 "Typed content can only be appended to an existing destination page.");
-        page.TypedOverlays.Add(new TypedOverlay(BuildTypedPage(width, height, content), artifact));
+        page.TypedOverlays.Add(new TypedOverlay(
+            BuildTypedPage(width, height, content), 0, artifact, marker, PdfPageBox.Crop, null,
+            1, 0, 0, 1, x, y));
+        _pagePresentationChanged = true;
+        return this;
+    }
+
+    /// <summary>
+    /// Appends typed content to several pages, each as <see cref="AppendPageDescribedContent"/> does when it has a
+    /// description and as <see cref="AppendPageArtifact(int, double, double, PdfContentStreamBuilder)"/> does when
+    /// it has none. Text-only content is authored in groups of pages that share one subset of each font; authored a
+    /// page at a time, every page carried its own copy of the font.
+    /// </summary>
+    internal PdfIncrementalPageEditor AppendTypedPages(
+        IReadOnlyList<(int PageIndex, double Width, double Height, PdfContentStreamBuilder Content, string? Description)> overlays)
+    {
+        ArgumentNullException.ThrowIfNull(overlays);
+        foreach (var overlay in overlays)
+        {
+            ValidateIndex(overlay.PageIndex, nameof(overlays));
+            ValidatePositiveFinite(overlay.Width, nameof(overlays));
+            ValidatePositiveFinite(overlay.Height, nameof(overlays));
+            ArgumentNullException.ThrowIfNull(overlay.Content, nameof(overlays));
+            if (overlay.Description is not null) ArgumentException.ThrowIfNullOrWhiteSpace(overlay.Description, nameof(overlays));
+            if (overlay.Content.MarkedContentIds.Count > 0)
+                throw new ArgumentException(
+                    "A typed page overlay cannot contain existing marked-content identifiers.", nameof(overlays));
+            if (_pages[overlay.PageIndex].Entry is null)
+                throw new InvalidOperationException(
+                    "Typed content can only be appended to an existing destination page.");
+        }
+        foreach (var group in SharedFontSubsets.Group(overlays, overlay => SharedFontSubsets.TextGlyphs(overlay.Content)))
+        {
+            PdfDocument authored = BuildTypedPages([.. group.Select(overlay => (overlay.Width, overlay.Height, overlay.Content))]);
+            for (int index = 0; index < group.Count; index++)
+            {
+                var overlay = group[index];
+                _pages[overlay.PageIndex].TypedOverlays.Add(new TypedOverlay(
+                    authored, index, overlay.Description is null, null, PdfPageBox.Crop, null,
+                    1, 0, 0, 1, 0, 0, overlay.Description));
+            }
+        }
         _pagePresentationChanged = true;
         return this;
     }
@@ -1442,14 +2228,108 @@ public sealed class PdfIncrementalPageEditor
             throw new ArgumentOutOfRangeException(nameof(sourcePageIndex));
         PdfPageTreeEntry sourcePage = sourceTree.Pages[sourcePageIndex];
         ValidateImportablePage(source, sourcePage,
-            allowFormWidgets: sourceTree.Catalog.ContainsKey(AcroFormName),
-            allowTaggedPage: sourceTree.Catalog.ContainsKey(StructTreeRootName));
+            allowFormWidgets: sourceTree.Catalog.ContainsKey(AcroFormName));
         EnsurePageCapacity(1);
         int batchId = _nextImportBatchId++;
         _pages.Insert(pageIndex,
             new PageState(source, sourceTree, sourcePage, wholeDocument: false, batchId));
         _orderChanged = true;
         return this;
+    }
+
+    /// <summary>
+    /// Copies one of this document's own pages to the place after it, to show <paramref name="second"/> while the
+    /// page shows <paramref name="first"/>. Both show one form: each field stays itself and goes to the half that
+    /// shows more of it, so its name, its value and the totals that read it are unchanged.
+    /// </summary>
+    internal void InsertSecondHalf(int pageIndex, PdfPageBoxBounds first, PdfPageBoxBounds second)
+    {
+        PageState page = _pages[pageIndex];
+        PdfPageTreeEntry entry = page.Entry
+            ?? throw new InvalidOperationException("Only an existing page can be divided.");
+        InsertImportedPage(pageIndex + 1, _document, entry.Index);
+        PageState half = _pages[pageIndex + 1];
+        half.SharesForm = true;
+        if (!entry.Dictionary.TryGetValue(AnnotsName, out PdfObject? value)) return;
+        var kept = new List<PdfObject>();
+        var copied = new List<PdfObject>();
+        bool hasWidgets = false;
+        foreach (PdfObject item in ResolveArray(_document, value, "A page /Annots value"))
+        {
+            var (Value, FinalReference) = ResolveCatalogWithIdentity(_document, item, "A page annotation");
+            bool isWidget = Value is PdfDictionary annotation
+                && annotation.TryGetValue(SubtypeName, out PdfObject? subtype)
+                && ResolveCatalogValue(_document, subtype, "A page annotation /Subtype value") is PdfName name
+                && name.Equals(WidgetName);
+            hasWidgets |= isWidget;
+            bool moves = isWidget && Shown((PdfDictionary)Value, second) > Shown((PdfDictionary)Value, first);
+            if (!moves) kept.Add(item);
+            if (!isWidget || moves) copied.Add(item);
+            if (moves && FinalReference is not null) _movedWidgets.Add((FinalReference, half));
+        }
+        if (!hasWidgets) return;
+        page.ReplaceAnnotations = true;
+        page.Annotations = kept.Count == 0 ? null : new PdfArray(kept);
+        half.SourceAnnotations = new PdfArray(copied);
+
+        double Shown(PdfDictionary widget, PdfPageBoxBounds box)
+        {
+            if (!widget.TryGetValue(RectangleName, out PdfObject? rectangle)
+                || ResolveCatalogValue(_document, rectangle, "A page widget /Rect value") is not PdfArray { Count: 4 } corners)
+                return 0;
+            double[] edges = [.. corners.Select(corner =>
+                ResolveCatalogValue(_document, corner, "A page widget /Rect value") switch
+                {
+                    PdfInteger number => number.Value,
+                    PdfReal number => number.Value,
+                    _ => 0d
+                })];
+            double width = Math.Min(box.Right, Math.Max(edges[0], edges[2])) - Math.Max(box.Left, Math.Min(edges[0], edges[2]));
+            double height = Math.Min(box.Top, Math.Max(edges[1], edges[3])) - Math.Max(box.Bottom, Math.Min(edges[1], edges[3]));
+            return width <= 0 || height <= 0 ? 0 : width * height;
+        }
+    }
+
+    // A widget names the page it is on, and so does the tag that holds it.
+    private void MoveWidgets(
+        PdfIncrementalUpdateBuilder update, IReadOnlyDictionary<PageState, PdfIndirectReference> pages)
+    {
+        if (_movedWidgets.Count == 0) return;
+        var tags = new Dictionary<long, PdfObject>();
+        if (_tree.Catalog.TryGetValue(StructTreeRootName, out PdfObject? root)
+            && ResolveDictionary(_document, root, "The /StructTreeRoot")
+                .TryGetValue(ParentTreeName, out PdfObject? parents))
+            foreach (PdfNumberTreeEntry entry in PdfNumberTree.Read(_document, parents))
+                tags[entry.Key] = entry.Value;
+        // One tag can hold several widgets, so its changes add up before it is written.
+        var changed = new Dictionary<int, PdfDictionary>();
+        foreach ((PdfIndirectReference reference, PageState state) in _movedWidgets)
+        {
+            PdfIndirectReference page = pages[state];
+            PdfDictionary widget = ResolveDictionary(_document, reference, "A page widget");
+            update.ReplaceObject(reference.ObjectNumber, ReplaceMany(widget,
+                new Dictionary<PdfName, PdfObject> { [Name("P")] = page }));
+            if (!widget.TryGetValue(StructureParentName, out PdfObject? keyValue)
+                || ResolveCatalogValue(_document, keyValue, "A widget /StructParent value") is not PdfInteger key
+                || !tags.TryGetValue(key.Value, out PdfObject? tagValue)) continue;
+            var (Value, FinalReference) = ResolveCatalogWithIdentity(_document, tagValue, "A structure element");
+            if (FinalReference is null || Value is not PdfDictionary tag) continue;
+            tag = changed.GetValueOrDefault(FinalReference.ObjectNumber, tag);
+            if (!tag.TryGetValue(StructureKidsName, out PdfObject? kids)) continue;
+            PdfObject resolvedKids = ResolveCatalogValue(_document, kids, "A structure element /K value");
+            PdfObject moved = resolvedKids is PdfArray array ? new PdfArray(array.Select(Move)) : Move(kids);
+            changed[FinalReference.ObjectNumber] = ReplaceMany(tag,
+                new Dictionary<PdfName, PdfObject> { [StructureKidsName] = moved });
+
+            PdfObject Move(PdfObject kid) =>
+                ResolveCatalogValue(_document, kid, "A structure element child") is PdfDictionary child
+                && child.TryGetValue(Name("Obj"), out PdfObject? target)
+                && ResolveCatalogWithIdentity(_document, target, "An OBJR /Obj value").FinalReference?.ObjectNumber
+                    == reference.ObjectNumber
+                    ? ReplaceMany(child, new Dictionary<PdfName, PdfObject> { [PageName] = page })
+                    : kid;
+        }
+        foreach ((int number, PdfDictionary tag) in changed) update.ReplaceObject(number, tag);
     }
 
     /// <summary>Copies a page from another document to the end of the current page order.</summary>
@@ -1485,8 +2365,7 @@ public sealed class PdfIncrementalPageEditor
                     nameof(sourcePageIndices));
             PdfPageTreeEntry sourcePage = sourceTree.Pages[sourcePageIndex];
             ValidateImportablePage(source, sourcePage,
-                allowFormWidgets: sourceTree.Catalog.ContainsKey(AcroFormName),
-                allowTaggedPage: sourceTree.Catalog.ContainsKey(StructTreeRootName));
+                allowFormWidgets: sourceTree.Catalog.ContainsKey(AcroFormName));
             selected.Add(sourcePage);
         }
         if (selected.Count == 0) return this;
@@ -1504,23 +2383,32 @@ public sealed class PdfIncrementalPageEditor
         InsertImportedPages(_pages.Count, source, sourcePageIndices);
 
     /// <summary>Copies every page from another document into the current page order.</summary>
-    public PdfIncrementalPageEditor InsertImportedDocument(int pageIndex, PdfDocument source)
+    public PdfIncrementalPageEditor InsertImportedDocument(int pageIndex, PdfDocument source) =>
+        InsertImportedDocument(pageIndex, source, includeBookmarks: true);
+
+    /// <summary>
+    /// Copies every page from another document into the current page order, with or without the
+    /// source's bookmarks.
+    /// </summary>
+    public PdfIncrementalPageEditor InsertImportedDocument(
+        int pageIndex, PdfDocument source, bool includeBookmarks)
     {
         ValidateInsertionIndex(pageIndex, nameof(pageIndex));
         ArgumentNullException.ThrowIfNull(source);
         EnforceSourceCopyPermission(source);
         PdfPageTree sourceTree = PdfPageTree.Read(source);
-        bool hasAcroForm = sourceTree.Catalog.ContainsKey(AcroFormName);
-        bool hasStructureTree = sourceTree.Catalog.ContainsKey(StructTreeRootName);
+        // Every page comes along, so widgets are kept whether or not the source declares an /AcroForm.
         foreach (PdfPageTreeEntry page in sourceTree.Pages)
-            ValidateImportablePage(source, page,
-                allowFormWidgets: hasAcroForm, allowTaggedPage: hasStructureTree);
+            ValidateImportablePage(source, page, allowFormWidgets: true);
         if (sourceTree.Pages.Count == 0) return this;
         EnsurePageCapacity(sourceTree.Pages.Count);
         int batchId = _nextImportBatchId++;
         _pages.InsertRange(pageIndex,
             sourceTree.Pages.Select(page =>
-                new PageState(source, sourceTree, page, wholeDocument: true, batchId)));
+                new PageState(source, sourceTree, page, wholeDocument: true, batchId)
+                {
+                    OmitOutline = !includeBookmarks
+                }));
         _orderChanged = true;
         return this;
     }
@@ -1528,6 +2416,13 @@ public sealed class PdfIncrementalPageEditor
     /// <summary>Copies every page from another document to the end of the current page order.</summary>
     public PdfIncrementalPageEditor AddImportedDocument(PdfDocument source) =>
         InsertImportedDocument(_pages.Count, source);
+
+    /// <summary>
+    /// Copies every page from another document to the end of the current page order, with or without
+    /// the source's bookmarks.
+    /// </summary>
+    public PdfIncrementalPageEditor AddImportedDocument(PdfDocument source, bool includeBookmarks) =>
+        InsertImportedDocument(_pages.Count, source, includeBookmarks);
 
     /// <summary>Rotates a page clockwise by 90 degrees relative to its effective rotation.</summary>
     public PdfIncrementalPageEditor RotateClockwise(int pageIndex) => Rotate(pageIndex, 90);
@@ -1701,6 +2596,42 @@ public sealed class PdfIncrementalPageEditor
         return this;
     }
 
+    /// <summary>Sets the explicit page tab sequence for every existing form widget.</summary>
+    public PdfIncrementalPageEditor SetFormWidgetTabOrder(
+        int pageIndex, IEnumerable<int> orderedWidgetObjectNumbers)
+    {
+        ValidateIndex(pageIndex, nameof(pageIndex));
+        ArgumentNullException.ThrowIfNull(orderedWidgetObjectNumbers);
+        PageState state = _pages[pageIndex];
+        if (state.Entry is null || state.ImportedDocument is not null)
+            throw new NotSupportedException(
+                "Explicit widget tab order requires an existing destination page.");
+        if (state.ReplaceAnnotations)
+            throw new InvalidOperationException(
+                "Widget tab order must be selected before other annotation-array changes.");
+        PdfFormWidgetInfo[] widgets = [.. PdfFormWidgetReader.ReadPage(_document, pageIndex)];
+        int[] requested = [.. orderedWidgetObjectNumbers];
+        int[] existing = [.. widgets.Select(widget => widget.ObjectNumber)];
+        if (requested.Length == 0 || requested.Distinct().Count() != requested.Length
+            || !requested.Order().SequenceEqual(existing.Order()))
+            throw new ArgumentException(
+                "The tab order must contain every page widget object exactly once.",
+                nameof(orderedWidgetObjectNumbers));
+        if (!state.Entry.Dictionary.TryGetValue(AnnotsName, out PdfObject? annotationsValue)
+            || ResolveCatalogValue(_document, annotationsValue,
+                $"Page {pageIndex + 1} /Annots value") is not PdfArray annotations)
+            throw new InvalidOperationException("The page has no annotation array.");
+        PdfObject[] reordered = [.. annotations];
+        int[] slots = [.. widgets.Select(widget => widget.AnnotationIndex).Order()];
+        Dictionary<int, PdfObject> references = widgets.ToDictionary(
+            widget => widget.ObjectNumber, widget => annotations[widget.AnnotationIndex]);
+        for (int index = 0; index < slots.Length; index++)
+            reordered[slots[index]] = references[requested[index]];
+        state.ReplaceAnnotations = true;
+        state.Annotations = new PdfArray(reordered);
+        return SetPageTabOrder(pageIndex, PdfPageTabOrder.AnnotationArray);
+    }
+
     /// <summary>Removes the page's explicit annotation tab order.</summary>
     public PdfIncrementalPageEditor ClearPageTabOrder(int pageIndex)
     {
@@ -1737,23 +2668,30 @@ public sealed class PdfIncrementalPageEditor
     /// <summary>Validates all pending edits and appends the required incremental revision or revisions.</summary>
     public byte[] Build(PdfIncrementalUpdateWriteOptions? options = null)
     {
+        FailedImportSource = null;
+        FailedBookmarksInTarget = false;
         if (!_orderChanged && !_rotationChanged && !_pageGeometryChanged
-            && !_pagePresentationChanged && !_catalogPresentationChanged)
+            && !_pagePresentationChanged && !_catalogPresentationChanged && !_formValuesChanged)
             throw new InvalidOperationException("The incremental page update is empty.");
         EnforcePasswordPermissions();
-        if (PdfSignatureReader.ReadCertificationPermission(_document).HasValue)
-            throw new InvalidOperationException(
-                "The document certification signature prohibits page-tree changes.");
+        EnforceCertificationPermissions();
         ValidateExistingStructureTreePageSet();
         _taggedOverlays.Clear();
-        var update = new PdfIncrementalUpdateBuilder(_document);
+        var update = new PdfIncrementalUpdateBuilder(_document, permissionsCheckedByCaller: true);
         bool mergesFormFields = _authoredForms.Count != 0 || _pages.Any(page =>
             page.ImportedTree?.Catalog.ContainsKey(AcroFormName) == true);
         bool deferFormFieldChanges = mergesFormFields
             && (_checkBoxValues.Count != 0 || _radioButtonValues.Count != 0
                 || _textFieldValues.Count != 0 || _choiceFieldValues.Count != 0
                 || _resetFieldValues.Count != 0 || _fieldMetadataChanges.Count != 0
-                || _fieldDefaultChanges.Count != 0);
+                || _fieldFlagChanges.Count != 0
+                || _textFieldBehaviorChanges.Count != 0
+                || _choiceFieldBehaviorChanges.Count != 0
+                || _textFieldAppearanceChanges.Count != 0
+                || _fieldNameChanges.Count != 0
+                || _clearedFieldActions.Count != 0
+                || _fieldDefaultChanges.Count != 0
+                || _formCalculationOrder is not null);
         bool deferFormFieldRemovals = _removedFormFields.Count != 0
             && mergesFormFields;
         if (_clearMetadata) update.SetDocumentInformation(null);
@@ -1761,7 +2699,17 @@ public sealed class PdfIncrementalPageEditor
         ApplyFormWidgetRectangleChanges(update);
         if (!deferFormFieldRemovals) ApplyFormFieldRemovals(update);
         if (_orderChanged)
-            BuildReorderedTree(update);
+        {
+            try { BuildReorderedTree(update); }
+            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+            {
+                // Tags, forms, layers and names are merged outside any one page, so an object that cannot
+                // be read there is traced back to the document it belongs to.
+                FailedImportSource ??= _pages.Select(page => page.ImportedDocument)
+                    .FirstOrDefault(source => source?.RaisedWhileReading(ex) == true);
+                throw;
+            }
+        }
         else
         {
             PreparePendingAuthoredForms(update,
@@ -1791,8 +2739,21 @@ public sealed class PdfIncrementalPageEditor
                 formUpdate._resetFieldValues[entry.Key] = entry.Value;
             foreach (var entry in _fieldMetadataChanges)
                 formUpdate._fieldMetadataChanges[entry.Key] = entry.Value;
+            foreach (var entry in _fieldFlagChanges)
+                formUpdate._fieldFlagChanges[entry.Key] = entry.Value;
+            foreach (var entry in _textFieldBehaviorChanges)
+                formUpdate._textFieldBehaviorChanges[entry.Key] = entry.Value;
+            foreach (var entry in _choiceFieldBehaviorChanges)
+                formUpdate._choiceFieldBehaviorChanges[entry.Key] = entry.Value;
+            foreach (var entry in _textFieldAppearanceChanges)
+                formUpdate._textFieldAppearanceChanges[entry.Key] = entry.Value;
+            foreach (var entry in _fieldNameChanges)
+                formUpdate._fieldNameChanges[entry.Key] = entry.Value;
+            foreach (string fieldName in _clearedFieldActions)
+                formUpdate._clearedFieldActions.Add(fieldName);
             foreach (var entry in _fieldDefaultChanges)
                 formUpdate._fieldDefaultChanges[entry.Key] = entry.Value;
+            formUpdate._formCalculationOrder = _formCalculationOrder;
             foreach (string fieldName in _removedFormFields)
                 formUpdate._removedFormFields.Add(fieldName);
             formUpdate._catalogPresentationChanged = true;
@@ -1806,18 +2767,66 @@ public sealed class PdfIncrementalPageEditor
         if (_checkBoxValues.Count == 0 && _radioButtonValues.Count == 0
             && _textFieldValues.Count == 0 && _choiceFieldValues.Count == 0
             && _resetFieldValues.Count == 0 && _fieldMetadataChanges.Count == 0
-            && _fieldDefaultChanges.Count == 0) return;
+            && _fieldFlagChanges.Count == 0
+            && _textFieldBehaviorChanges.Count == 0
+            && _choiceFieldBehaviorChanges.Count == 0
+            && _textFieldAppearanceChanges.Count == 0
+            && _fieldNameChanges.Count == 0
+            && _clearedFieldActions.Count == 0
+            && _fieldDefaultChanges.Count == 0
+            && _formCalculationOrder is null) return;
         if (!_tree.Catalog.TryGetValue(AcroFormName, out PdfObject? formValue))
             throw new InvalidOperationException("The document has no AcroForm fields.");
-        PdfDictionary form = ResolveDictionary(
+        var (formObject, formReference) = ResolveOutlineWithIdentity(
             _document, formValue, "The catalog /AcroForm value");
+        PdfDictionary form = formObject as PdfDictionary
+            ?? throw new InvalidOperationException(
+                "The catalog /AcroForm value is not a dictionary.");
         PdfArray fields = FormFields(_document, form);
         var matched = new HashSet<string>(StringComparer.Ordinal);
         var metadataMatched = new HashSet<string>(StringComparer.Ordinal);
+        var flagsMatched = new HashSet<string>(StringComparer.Ordinal);
+        var behaviorMatched = new HashSet<string>(StringComparer.Ordinal);
+        var choiceBehaviorMatched = new HashSet<string>(StringComparer.Ordinal);
+        var appearanceMatched = new HashSet<string>(StringComparer.Ordinal);
+        var namesMatched = new HashSet<string>(StringComparer.Ordinal);
+        var actionsMatched = new HashSet<string>(StringComparer.Ordinal);
         var defaultMatched = new HashSet<string>(StringComparer.Ordinal);
+        var resultingNames = new Dictionary<string, (string Original, bool IsParent)>(StringComparer.Ordinal);
+        var fieldReferences = new Dictionary<string, PdfIndirectReference>(
+            StringComparer.Ordinal);
         var visited = new HashSet<(int ObjectNumber, int Generation)>();
+        var twinFailures = new Dictionary<string, ExceptionDispatchInfo>(StringComparer.Ordinal);
+        HashSet<string> repeatedNames = _checkBoxValues.Count == 0 && _radioButtonValues.Count == 0
+            && _textFieldValues.Count == 0 && _choiceFieldValues.Count == 0
+            && _resetFieldValues.Count == 0 && _textFieldAppearanceChanges.Count == 0
+                ? [] : RepeatedFieldNames(fields);
         foreach (PdfObject field in fields)
-            Visit(field, null, null, 0);
+            Visit(field, null, null, null, 0);
+        foreach (var (unlisted, parentName) in UnlistedFieldRoots(visited))
+            Visit(unlisted, parentName, parentName, null, 0);
+        foreach ((string name, ExceptionDispatchInfo failure) in twinFailures)
+            if (!matched.Contains(name) && !appearanceMatched.Contains(name))
+                failure.Throw();
+        FieldsThatKeptTheirValue = [.. twinFailures.Keys.Order(StringComparer.Ordinal)];
+        if (_formCalculationOrder is not null)
+        {
+            PdfObject[] order = [.. _formCalculationOrder.Select(name =>
+                fieldReferences.TryGetValue(name, out PdfIndirectReference? reference)
+                    ? reference
+                    : throw new InvalidOperationException(
+                        $"The AcroForm has no field named '{name}'."))];
+            PdfDictionary updatedForm = order.Length == 0
+                ? ReplaceMany(form, [], [CalculationOrderName])
+                : ReplaceMany(form, new Dictionary<PdfName, PdfObject>
+                {
+                    [CalculationOrderName] = new PdfArray(order)
+                });
+            if (formReference is PdfIndirectReference reference)
+                update.ReplaceObject(reference.ObjectNumber, updatedForm);
+            else
+                _replacementAcroForm = updatedForm;
+        }
         foreach (string requested in _checkBoxValues.Keys)
             if (!matched.Contains(requested))
                 throw new InvalidOperationException(
@@ -1842,12 +2851,37 @@ public sealed class PdfIncrementalPageEditor
             if (!metadataMatched.Contains(requested))
                 throw new InvalidOperationException(
                     $"The AcroForm has no field named '{requested}'.");
+        foreach (string requested in _fieldFlagChanges.Keys)
+            if (!flagsMatched.Contains(requested))
+                throw new InvalidOperationException(
+                    $"The AcroForm has no field named '{requested}'.");
+        foreach (string requested in _textFieldBehaviorChanges.Keys)
+            if (!behaviorMatched.Contains(requested))
+                throw new InvalidOperationException(
+                    $"The AcroForm has no text field named '{requested}'.");
+        foreach (string requested in _choiceFieldBehaviorChanges.Keys)
+            if (!choiceBehaviorMatched.Contains(requested))
+                throw new InvalidOperationException(
+                    $"The AcroForm has no choice field named '{requested}'.");
+        foreach (string requested in _textFieldAppearanceChanges.Keys)
+            if (!appearanceMatched.Contains(requested))
+                throw new InvalidOperationException(
+                    $"The AcroForm has no text field named '{requested}'.");
+        foreach (string requested in _fieldNameChanges.Keys)
+            if (!namesMatched.Contains(requested))
+                throw new InvalidOperationException(
+                    $"The AcroForm has no field named '{requested}'.");
+        foreach (string requested in _clearedFieldActions)
+            if (!actionsMatched.Contains(requested))
+                throw new InvalidOperationException(
+                    $"The AcroForm has no field named '{requested}'.");
         foreach (string requested in _fieldDefaultChanges.Keys)
             if (!defaultMatched.Contains(requested))
                 throw new InvalidOperationException(
                     $"The AcroForm has no field named '{requested}'.");
 
-        void Visit(PdfObject value, string? parentName, PdfName? inheritedType, int depth)
+        void Visit(PdfObject value, string? originalParentName,
+            string? resultingParentName, PdfName? inheritedType, int depth)
         {
             if (depth >= 256)
                 throw new InvalidOperationException("The AcroForm field tree is too deeply nested.");
@@ -1867,7 +2901,9 @@ public sealed class PdfIncrementalPageEditor
                     _document, typeValue, "An AcroForm field /FT value") as PdfName
                     ?? throw new InvalidOperationException(
                         "An AcroForm field /FT value is not a name.");
-            string? qualifiedName = parentName;
+            string? qualifiedName = originalParentName;
+            string? resultingQualifiedName = resultingParentName;
+            bool hierarchyParent = fieldType is null && field.ContainsKey(KidsName);
             bool hasPartialName = field.TryGetValue(FieldName, out PdfObject? nameValue);
             if (hasPartialName)
             {
@@ -1877,12 +2913,120 @@ public sealed class PdfIncrementalPageEditor
                         "An AcroForm field /T value is not a string.");
                 string part = PdfUnicodeEncoding.DecodeTextString(
                     partialName.Bytes.Span, "An AcroForm field /T value");
-                qualifiedName = parentName is null ? part : $"{parentName}.{part}";
+                qualifiedName = originalParentName is null
+                    ? part : $"{originalParentName}.{part}";
+                if (_formCalculationOrder is not null
+                    && !fieldReferences.TryAdd(qualifiedName, reference)
+                    && (!hierarchyParent || _formCalculationOrder.Contains(qualifiedName, StringComparer.Ordinal)))
+                    throw new InvalidOperationException(
+                        $"The AcroForm contains more than one field named '{qualifiedName}'.");
+                string resultingPart = part;
+                if (_fieldNameChanges.TryGetValue(qualifiedName, out string? replacementName))
+                {
+                    if (!namesMatched.Add(qualifiedName))
+                        throw new InvalidOperationException(
+                            $"The AcroForm contains more than one field named '{qualifiedName}'.");
+                    resultingPart = replacementName;
+                }
+                resultingQualifiedName = resultingParentName is null
+                    ? resultingPart : $"{resultingParentName}.{resultingPart}";
+                if (!resultingNames.TryAdd(resultingQualifiedName, (qualifiedName, hierarchyParent)))
+                {
+                    var previous = resultingNames[resultingQualifiedName];
+                    // A name the file already repeats is not this edit's doing, even when a rename moves
+                    // every copy together; only a rename onto another field's name is refused.
+                    if (previous.Original != qualifiedName)
+                        throw new InvalidOperationException(
+                            $"Renaming the AcroForm field '{qualifiedName}' would create the duplicate name '{resultingQualifiedName}'.");
+                }
             }
             PdfFormFieldMetadata? metadata = null;
             bool hasMetadataChange = hasPartialName && qualifiedName is not null
                 && _fieldMetadataChanges.TryGetValue(qualifiedName, out metadata);
             PdfDictionary editedField = field;
+            bool clearActions = qualifiedName is not null
+                && _clearedFieldActions.Contains(qualifiedName);
+            if (clearActions)
+            {
+                actionsMatched.Add(qualifiedName!);
+                editedField = ReplaceMany(editedField, [],
+                    [ActionName, AdditionalActionsName]);
+            }
+            string? newPartialName = null;
+            bool hasNameChange = hasPartialName && qualifiedName is not null
+                && _fieldNameChanges.TryGetValue(qualifiedName, out newPartialName);
+            if (hasNameChange)
+                editedField = ReplaceMany(editedField,
+                    new Dictionary<PdfName, PdfObject>
+                    {
+                        [FieldName] = TextString(newPartialName!)
+                    });
+            PendingCommonFieldFlags? flagChange = null;
+            bool hasFlagChange = hasPartialName && qualifiedName is not null
+                && _fieldFlagChanges.TryGetValue(qualifiedName, out flagChange);
+            if (hasFlagChange)
+            {
+                if (!flagsMatched.Add(qualifiedName!))
+                    throw new InvalidOperationException(
+                        $"The AcroForm contains more than one field named '{qualifiedName}'.");
+                long flags = FieldFlags(editedField, qualifiedName!);
+                flags = (flags & ~7L)
+                    | (flagChange!.ReadOnly ? 1L : 0L)
+                    | (flagChange.Required ? 1L << 1 : 0L)
+                    | (flagChange.NoExport ? 1L << 2 : 0L);
+                editedField = ReplaceMany(editedField,
+                    new Dictionary<PdfName, PdfObject>
+                    {
+                        [FieldFlagsName] = new PdfInteger(flags)
+                    });
+            }
+            PendingTextFieldBehavior? behaviorChange = null;
+            bool hasBehaviorChange = hasPartialName && qualifiedName is not null
+                && _textFieldBehaviorChanges.TryGetValue(
+                    qualifiedName, out behaviorChange);
+            if (hasBehaviorChange)
+            {
+                if (!behaviorMatched.Add(qualifiedName!))
+                    throw new InvalidOperationException(
+                        $"The AcroForm contains more than one field named '{qualifiedName}'.");
+                if (fieldType is null || !fieldType.Equals(TextFieldName))
+                    throw new InvalidOperationException(
+                        $"The AcroForm field '{qualifiedName}' is not a text field.");
+                long flags = FieldFlags(editedField, qualifiedName!);
+                flags = (flags & ~((1L << 12) | (1L << 23)))
+                    | (behaviorChange!.Multiline ? 1L << 12 : 0L)
+                    | (behaviorChange.DoNotScroll ? 1L << 23 : 0L);
+                editedField = ReplaceMany(editedField,
+                    new Dictionary<PdfName, PdfObject>
+                    {
+                        [FieldFlagsName] = new PdfInteger(flags),
+                        [QuaddingName] = new PdfInteger((int)behaviorChange.Alignment)
+                    });
+            }
+            PendingChoiceFieldBehavior? choiceBehaviorChange = null;
+            bool hasChoiceBehaviorChange = hasPartialName && qualifiedName is not null
+                && _choiceFieldBehaviorChanges.TryGetValue(
+                    qualifiedName, out choiceBehaviorChange);
+            if (hasChoiceBehaviorChange)
+            {
+                if (!choiceBehaviorMatched.Add(qualifiedName!))
+                    throw new InvalidOperationException(
+                        $"The AcroForm contains more than one field named '{qualifiedName}'.");
+                if (fieldType is null || !fieldType.Equals(ChoiceFieldName))
+                    throw new InvalidOperationException(
+                        $"The AcroForm field '{qualifiedName}' is not a choice field.");
+                long flags = FieldFlags(editedField, qualifiedName!);
+                flags = (flags & ~((1L << 19) | (1L << 22) | (1L << 26)))
+                    | (choiceBehaviorChange!.SortOptions ? 1L << 19 : 0L)
+                    | (choiceBehaviorChange.DoNotSpellCheck ? 1L << 22 : 0L)
+                    | (choiceBehaviorChange.CommitOnSelectionChange ? 1L << 26 : 0L);
+                editedField = ReplaceMany(editedField,
+                    new Dictionary<PdfName, PdfObject>
+                    {
+                        [FieldFlagsName] = new PdfInteger(flags),
+                        [QuaddingName] = new PdfInteger((int)choiceBehaviorChange.Alignment)
+                    });
+            }
             PendingFieldDefaultValue? defaultChange = null;
             bool hasDefaultChange = hasPartialName && qualifiedName is not null
                 && _fieldDefaultChanges.TryGetValue(
@@ -1909,88 +3053,192 @@ public sealed class PdfIncrementalPageEditor
                 else replacements[MappingName] = TextString(metadata.MappingName);
                 editedField = ReplaceMany(editedField, replacements, removals);
             }
-            if (hasPartialName && qualifiedName is not null
+            PendingTextFieldAppearance? appearanceChange = null;
+            bool hasAppearanceChange = hasPartialName && qualifiedName is not null
+                && _textFieldAppearanceChanges.TryGetValue(
+                    qualifiedName, out appearanceChange);
+            // A parent that only groups fields holds no value, so it stands in no field's way.
+            bool holdsValue = hasPartialName && qualifiedName is not null && !hierarchyParent;
+            bool otherChanges = hasMetadataChange || hasDefaultChange || hasFlagChange
+                || hasBehaviorChange || hasChoiceBehaviorChange
+                || hasNameChange || hasAppearanceChange || clearActions;
+            if (holdsValue
                 && _resetFieldValues.TryGetValue(
-                    qualifiedName, out TrueTypeFont? resetFont))
+                    qualifiedName!, out TrueTypeFont? resetFont))
             {
-                if (!matched.Add(qualifiedName))
-                    throw new InvalidOperationException(
-                        $"The AcroForm contains more than one field named '{qualifiedName}'.");
-                ResetField(update, reference, editedField, form, fieldType,
-                    qualifiedName, resetFont);
+                // A name the file repeats is one field to the caller, so every copy takes the value.
+                if (TwinTakes(() => ResetField(update, reference, editedField, form, fieldType,
+                        qualifiedName!, resetFont)))
+                    matched.Add(qualifiedName!);
             }
-            else if (hasPartialName && qualifiedName is not null
-                && _checkBoxValues.TryGetValue(qualifiedName, out bool checkedValue))
+            else if (holdsValue
+                && _checkBoxValues.TryGetValue(qualifiedName!, out bool checkedValue))
             {
-                if (!matched.Add(qualifiedName))
-                    throw new InvalidOperationException(
-                        $"The AcroForm contains more than one field named '{qualifiedName}'.");
                 if (fieldType is null || !fieldType.Equals(ButtonFieldName))
                     throw new InvalidOperationException(
                         $"The AcroForm field '{qualifiedName}' is not a checkbox button field.");
-                ValidateCheckBoxFlags(field, qualifiedName);
-                UpdateCheckBoxField(
-                    update, reference, editedField, qualifiedName, checkedValue);
+                ValidateCheckBoxFlags(field, qualifiedName!);
+                if (TwinTakes(() => UpdateCheckBoxField(
+                        update, reference, editedField, qualifiedName!, checkedValue)))
+                    matched.Add(qualifiedName!);
             }
-            else if (hasPartialName && qualifiedName is not null
-                && _radioButtonValues.TryGetValue(qualifiedName, out string? radioValue))
+            else if (holdsValue
+                && _radioButtonValues.TryGetValue(qualifiedName!, out string? radioValue))
             {
-                if (!matched.Add(qualifiedName))
-                    throw new InvalidOperationException(
-                        $"The AcroForm contains more than one field named '{qualifiedName}'.");
                 if (fieldType is null || !fieldType.Equals(ButtonFieldName))
                     throw new InvalidOperationException(
                         $"The AcroForm field '{qualifiedName}' is not a radio-button field.");
-                ValidateRadioButtonFlags(editedField, qualifiedName);
-                UpdateRadioButtonField(
-                    update, reference, editedField, qualifiedName, radioValue);
+                ValidateRadioButtonFlags(editedField, qualifiedName!);
+                if (TwinTakes(() => UpdateRadioButtonField(
+                        update, reference, editedField, qualifiedName!, radioValue)))
+                    matched.Add(qualifiedName!);
+                // A group must not show two selections, so a twin without that state turns off.
+                else
+                    UpdateRadioButtonField(update, reference, editedField, qualifiedName!, null);
             }
-            else if (hasPartialName && qualifiedName is not null
-                && _textFieldValues.TryGetValue(
-                    qualifiedName, out PendingTextFieldValue? textValue))
+            else if (holdsValue
+                && (_textFieldValues.TryGetValue(
+                        qualifiedName!, out PendingTextFieldValue? textValue)
+                    || hasAppearanceChange))
             {
-                if (!matched.Add(qualifiedName))
-                    throw new InvalidOperationException(
-                        $"The AcroForm contains more than one field named '{qualifiedName}'.");
                 if (fieldType is null || !fieldType.Equals(TextFieldName))
                     throw new InvalidOperationException(
                         $"The AcroForm field '{qualifiedName}' is not a text field.");
-                UpdateTextField(
-                    update, reference, editedField, form, qualifiedName, textValue);
+                if (TwinTakes(() => ApplyTextField(
+                        update, reference, editedField, form, qualifiedName!, textValue, appearanceChange)))
+                {
+                    if (textValue is not null) matched.Add(qualifiedName!);
+                    if (hasAppearanceChange) appearanceMatched.Add(qualifiedName!);
+                }
             }
-            else if (hasPartialName && qualifiedName is not null
+            else if (holdsValue
                 && _choiceFieldValues.TryGetValue(
-                    qualifiedName, out PendingChoiceFieldValue? choiceValue))
+                    qualifiedName!, out PendingChoiceFieldValue? choiceValue))
             {
-                if (!matched.Add(qualifiedName))
-                    throw new InvalidOperationException(
-                        $"The AcroForm contains more than one field named '{qualifiedName}'.");
                 if (fieldType is null || !fieldType.Equals(ChoiceFieldName))
                     throw new InvalidOperationException(
                         $"The AcroForm field '{qualifiedName}' is not a choice field.");
-                UpdateChoiceField(
-                    update, reference, editedField, form, qualifiedName, choiceValue);
+                if (TwinTakes(() => UpdateChoiceField(
+                        update, reference, editedField, form, qualifiedName!, choiceValue)))
+                    matched.Add(qualifiedName!);
             }
-            else if (hasMetadataChange || hasDefaultChange)
+            else if (otherChanges)
                 update.ReplaceObject(reference.ObjectNumber, editedField);
             if (!field.TryGetValue(KidsName, out PdfObject? kidsValue)) return;
             PdfArray kids = ResolveArray(
                 _document, kidsValue, "An AcroForm field /Kids value");
             foreach (PdfObject kid in kids)
-                Visit(kid, qualifiedName, fieldType, depth + 1);
+                Visit(kid, qualifiedName, resultingQualifiedName, fieldType, depth + 1);
+
+            // A name the file repeats breaks the rule that one name is one field, so its copies can
+            // differ in options, length limits or soundness. One that cannot take the value keeps its
+            // own and everything else stays as it was, and only a value no copy can take is refused.
+            bool TwinTakes(Action apply)
+            {
+                if (!repeatedNames.Contains(qualifiedName!))
+                {
+                    apply();
+                    return true;
+                }
+                PdfIncrementalUpdateBuilder.Checkpoint checkpoint = update.Mark();
+                try
+                {
+                    apply();
+                    return true;
+                }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                {
+                    checkpoint.Restore();
+                    twinFailures.TryAdd(qualifiedName!, ExceptionDispatchInfo.Capture(error));
+                    if (otherChanges) update.ReplaceObject(reference.ObjectNumber, editedField);
+                    return false;
+                }
+            }
+        }
+    }
+
+    private void ApplyTextField(
+        PdfIncrementalUpdateBuilder update, PdfIndirectReference reference,
+        PdfDictionary field, PdfDictionary form, string fieldName,
+        PendingTextFieldValue? textValue, PendingTextFieldAppearance? appearanceChange)
+    {
+        if (textValue is null || textValue.KeepsItsValue)
+        {
+            PdfObject? currentValue = field.TryGetValue(
+                FieldValueName, out PdfObject? fieldValue)
+                ? ResolveCatalogValue(_document, fieldValue,
+                    $"The text field '{fieldName}' /V value")
+                : null;
+            string currentText = currentValue switch
+            {
+                null => string.Empty,
+                PdfString currentString => PdfUnicodeEncoding.DecodeTextString(
+                    currentString.Bytes.Span,
+                    $"The text field '{fieldName}' /V value"),
+                _ => throw new InvalidOperationException(
+                    $"The text field '{fieldName}' /V value is not a string.")
+            };
+            textValue = (textValue ?? new PendingTextFieldValue(
+                currentText, null, null, false, null, null)) with
+            {
+                Value = currentText,
+                EmbeddedFont = textValue?.FontForValue?.Invoke(currentText)
+            };
+        }
+        if (appearanceChange is not null)
+            textValue = textValue with
+            {
+                EmbeddedFont = appearanceChange.EmbeddedFont,
+                FontSize = appearanceChange.FontSize,
+                AppearanceStyle = appearanceChange.AppearanceStyle
+            };
+        UpdateTextField(update, reference, field, form, fieldName, textValue);
+    }
+
+    // Field names the form's tree carries more than once. Anything malformed is left for the edit itself.
+    private HashSet<string> RepeatedFieldNames(PdfArray fields)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var repeated = new HashSet<string>(StringComparer.Ordinal);
+        var visited = new HashSet<(int ObjectNumber, int Generation)>();
+        foreach (PdfObject field in fields) Walk(field, null, 0);
+        foreach (var (unlisted, parentName) in UnlistedFieldRoots(visited)) Walk(unlisted, parentName, 0);
+        return repeated;
+
+        void Walk(PdfObject value, string? parentName, int depth)
+        {
+            if (depth >= 256) return;
+            var (Value, FinalReference) = ResolveOutlineWithIdentity(
+                _document, value, "An AcroForm field");
+            if (FinalReference is null || Value is not PdfDictionary field
+                || !visited.Add((FinalReference.ObjectNumber, FinalReference.Generation))) return;
+            string? name = parentName;
+            if (field.TryGetValue(FieldName, out PdfObject? nameValue)
+                && ResolveCatalogValue(_document, nameValue, "An AcroForm field /T value") is PdfString partial)
+            {
+                string part = PdfUnicodeEncoding.DecodeTextString(
+                    partial.Bytes.Span, "An AcroForm field /T value");
+                name = parentName is null ? part : $"{parentName}.{part}";
+                if (!seen.Add(name)) repeated.Add(name);
+            }
+            if (!field.TryGetValue(KidsName, out PdfObject? kidsValue)) return;
+            foreach (PdfObject kid in ResolveArray(
+                         _document, kidsValue, "An AcroForm field /Kids value"))
+                Walk(kid, name, depth + 1);
         }
     }
 
     private void ApplyFormWidgetRectangleChanges(PdfIncrementalUpdateBuilder update)
     {
-        if (_widgetRectangleChanges.Count == 0) return;
+        if (_widgetRectangleChanges.Count == 0 && _widgetVisibilityChanges.Count == 0) return;
         var reachable = new HashSet<(int ObjectNumber, int Generation)>();
         for (int pageIndex = 0; pageIndex < _tree.Pages.Count; pageIndex++)
             foreach (PdfFormWidgetInfo widget in PdfFormWidgetReader.ReadPage(_document, pageIndex))
                 if (widget.ObjectNumber > 0)
                     reachable.Add((widget.ObjectNumber, widget.Generation));
 
-        foreach ((var identity, PendingWidgetRectangle rectangle) in _widgetRectangleChanges)
+        foreach (var identity in _widgetRectangleChanges.Keys
+                     .Concat(_widgetVisibilityChanges.Keys).Distinct())
         {
             if (!reachable.Contains(identity))
                 throw new InvalidOperationException(
@@ -1998,16 +3246,29 @@ public sealed class PdfIncrementalPageEditor
             var reference = new PdfIndirectReference(identity.ObjectNumber, identity.Generation);
             PdfDictionary widget = ResolveDictionary(
                 _document, reference, "The form widget");
-            PdfDictionary replacement = ReplaceMany(widget,
-                new Dictionary<PdfName, PdfObject>
-                {
-                    [RectangleName] = new PdfArray([
+            var replacements = new Dictionary<PdfName, PdfObject>();
+            if (_widgetRectangleChanges.TryGetValue(identity,
+                    out PendingWidgetRectangle? rectangle))
+                replacements[RectangleName] = new PdfArray([
                         Number(rectangle.Left), Number(rectangle.Bottom),
-                        Number(rectangle.Right), Number(rectangle.Top)])
-                });
+                        Number(rectangle.Right), Number(rectangle.Top)]);
+            if (_widgetVisibilityChanges.TryGetValue(identity,
+                    out PdfFormFieldVisibility visibility))
+                replacements[AnnotationFlagsName] = new PdfInteger(
+                    FormWidgetFlags(visibility));
+            PdfDictionary replacement = ReplaceMany(widget, replacements);
             update.ReplaceObject(identity.ObjectNumber, replacement);
         }
     }
+
+    private static int FormWidgetFlags(PdfFormFieldVisibility visibility) => visibility switch
+    {
+        PdfFormFieldVisibility.Visible => 4,
+        PdfFormFieldVisibility.Hidden => 2,
+        PdfFormFieldVisibility.VisibleButDoesNotPrint => 0,
+        PdfFormFieldVisibility.HiddenButPrintable => 36,
+        _ => throw new ArgumentOutOfRangeException(nameof(visibility))
+    };
 
     private void PreparePendingAuthoredForms(
         PdfIncrementalUpdateBuilder update,
@@ -2116,7 +3377,7 @@ public sealed class PdfIncrementalPageEditor
         }
         if (widgets.Count == 0) return source;
 
-        var update = new PdfIncrementalUpdateBuilder(document);
+        var update = new PdfIncrementalUpdateBuilder(document, permissionsCheckedByCaller: true);
         var (Value, FinalReference) = ResolveCatalogWithIdentity(
             document, tree.Catalog[StructTreeRootName], "The structure-tree root");
         PdfDictionary root = Value as PdfDictionary
@@ -2277,7 +3538,7 @@ public sealed class PdfIncrementalPageEditor
     {
         PdfDocument document = PdfDocument.Open(source);
         PdfPageTree tree = PdfPageTree.Read(document);
-        var update = new PdfIncrementalUpdateBuilder(document);
+        var update = new PdfIncrementalUpdateBuilder(document, permissionsCheckedByCaller: true);
         var (Value, FinalReference) = ResolveCatalogWithIdentity(
             document, tree.Catalog[StructTreeRootName], "The structure-tree root");
         PdfDictionary root = Value as PdfDictionary
@@ -2545,6 +3806,9 @@ public sealed class PdfIncrementalPageEditor
         var matched = new HashSet<string>(StringComparer.Ordinal);
         var visited = new HashSet<(int ObjectNumber, int Generation)>();
         List<PdfObject> retained = RewriteList(fields, null, 0);
+        // Widgets on the pages that /Fields never lists still carry the reader's names (#466).
+        foreach (var (unlisted, parentName) in UnlistedFieldRoots([.. visited, .. removedFields]))
+            RewriteList(new PdfArray([unlisted]), parentName, 0);
         foreach (string requested in _removedFormFields)
             if (!matched.Contains(requested))
                 throw new InvalidOperationException(
@@ -2616,7 +3880,10 @@ public sealed class PdfIncrementalPageEditor
             _pagePresentationChanged = true;
         }
         if (_tree.Catalog.ContainsKey(StructTreeRootName))
-            _removedTaggedWidgets.UnionWith(removedWidgets);
+            _removedTaggedWidgets.UnionWith(removedWidgets.Where(widget =>
+                ResolveDictionary(_document,
+                    new PdfIndirectReference(widget.ObjectNumber, widget.Generation),
+                    "A removed form widget").ContainsKey(StructureParentName)));
 
         List<PdfObject> RewriteList(PdfArray list, string? parentName, int depth)
         {
@@ -2649,9 +3916,7 @@ public sealed class PdfIncrementalPageEditor
                 }
                 if (qualifiedName is not null && _removedFormFields.Contains(qualifiedName))
                 {
-                    if (!matched.Add(qualifiedName))
-                        throw new InvalidOperationException(
-                            $"The AcroForm contains more than one field named '{qualifiedName}'.");
+                    matched.Add(qualifiedName);
                     CollectRemoved(fieldValue, 0);
                     continue;
                 }
@@ -2771,7 +4036,7 @@ public sealed class PdfIncrementalPageEditor
                 [DefaultValueName] = value
             });
         }
-        var validationUpdate = new PdfIncrementalUpdateBuilder(_document);
+        var validationUpdate = new PdfIncrementalUpdateBuilder(_document, permissionsCheckedByCaller: true);
         ResetField(validationUpdate, fieldReference, changed, form, fieldType,
             fieldName, pending.EmbeddedFont);
         return changed;
@@ -2840,7 +4105,7 @@ public sealed class PdfIncrementalPageEditor
                     $"The text field '{fieldName}' /DV value is not a string.")
             };
             UpdateTextField(update, fieldReference, field, form, fieldName,
-                new PendingTextFieldValue(text, embeddedFont, null, false, null));
+                new PendingTextFieldValue(text, embeddedFont, null, false, null, null));
             return;
         }
         if (fieldType.Equals(ButtonFieldName))
@@ -3137,10 +4402,29 @@ public sealed class PdfIncrementalPageEditor
             Alignment = (PdfTextFieldAlignment)OptionalInteger(
                 field, QuaddingName, 0, 2, fieldName)
         };
+        // A comb field keeps its /MaxLen and /Rect. A value longer than /MaxLen is refused, so a field
+        // that repeats the name but is too short keeps its own value.
+        string appearanceValue = pending.Value;
         (double existingFontSize, PdfRgbColor textColor) = TextDefaultAppearance(field, form, fieldName);
         double requestedFontSize = pending.FontSize ?? existingFontSize;
+        // Underline and strikethrough live in the field's /DS, so a new value keeps them like its /DA color.
+        string? existingStyle = field.TryGetValue(DefaultStyleName, out PdfObject? styleValue)
+            && ResolveCatalogValue(_document, styleValue, $"The text field '{fieldName}' /DS value") is PdfString styleString
+            ? PdfUnicodeEncoding.DecodeTextString(styleString.Bytes.Span, $"The text field '{fieldName}' /DS value")
+            : null;
+        (bool savedUnderline, bool savedStrike) = TextDecorationsOf(existingStyle);
+        bool underline = pending.Underline ?? savedUnderline;
+        bool strikeThrough = pending.StrikeThrough ?? savedStrike;
+        PdfObject? replacedStyle = pending.Underline.HasValue || pending.StrikeThrough.HasValue
+            ? WithTextDecorations(existingStyle, underline, strikeThrough) is { Length: > 0 } css
+                ? TextString(css) : null
+            : existingStyle is null ? null : styleValue;
+        PdfName[] removedFieldKeys = replacedStyle is null && existingStyle is not null
+            ? [RichValueName, DefaultStyleName] : [RichValueName];
         PdfString? overriddenAppearance = pending.FontSize.HasValue
-            ? OverrideDefaultAppearance(field, form, fieldName, requestedFontSize)
+            || pending.AppearanceStyle is not null || pending.TextColor is not null
+            ? OverrideDefaultAppearance(field, form, fieldName,
+                pending.FontSize, pending.TextColor ?? pending.AppearanceStyle?.TextColor)
             : null;
         var widgets = new List<(PdfIndirectReference Reference, PdfDictionary Dictionary)>();
         Collect(fieldReference, field, 0);
@@ -3153,8 +4437,21 @@ public sealed class PdfIncrementalPageEditor
             (double width, double height) = WidgetSize(widget, fieldName);
             PdfFormFieldAppearanceStyle style = ExistingAppearanceStyle(
                 widget, textColor, fieldName);
+            if (pending.AppearanceStyle is not null)
+                style = pending.AppearanceStyle;
             if (pending.HasBackgroundColor)
                 style = style with { BackgroundColor = pending.BackgroundColor };
+            if (pending.Border is { } border)
+                style = style with
+                {
+                    BorderColor = border.Color,
+                    BorderWidth = border.Width,
+                    BorderStyle = border.Style,
+                    DashPattern = border.DashPattern
+                };
+            if (pending.TextColor is { } textColorOverride)
+                style = style with { TextColor = textColorOverride };
+            style = style with { Underline = underline, StrikeThrough = strikeThrough };
             double fontSize = requestedFontSize;
             if (fontSize == 0)
             {
@@ -3165,9 +4462,9 @@ public sealed class PdfIncrementalPageEditor
             }
             byte[] authored = new PdfDocumentBuilder()
                 .AddBlankPage(Math.Max(1, width), Math.Max(1, height))
-                .AddTextField(0, "field", 0, 0, width, height, pending.Value,
+                .AddTextField(0, "field", 0, 0, width, height, appearanceValue,
                     fontSize, options, pending.EmbeddedFont,
-                    defaultValue: pending.Value, appearanceStyle: style)
+                    defaultValue: appearanceValue, appearanceStyle: style)
                 .Build();
             PdfDocument appearanceDocument = PdfDocument.Open(authored);
             PdfDictionary appearanceCatalog = ResolveDictionary(
@@ -3205,16 +4502,22 @@ public sealed class PdfIncrementalPageEditor
                 [AppearanceCharacteristicsName] = importer.Import(
                     appearanceField[AppearanceCharacteristicsName])
             };
+            // A new border also goes into the widget's /BS, so a later redraw reads the border it now has.
+            if ((pending.Border is not null || pending.AppearanceStyle is not null)
+                && appearanceField.TryGetValue(BorderStyleName, out PdfObject? generatedBorder))
+                replacements[BorderStyleName] = importer.Import(generatedBorder);
             if (widgetReference.Equals(fieldReference))
             {
                 replacements[FieldValueName] = TextString(pending.Value);
                 replacements[FieldFlagsName] = new PdfInteger(flags & ~(1L << 25));
                 if (overriddenAppearance is not null)
                     replacements[DefaultAppearanceName] = overriddenAppearance;
+                if (replacedStyle is not null)
+                    replacements[DefaultStyleName] = replacedStyle;
             }
             update.ReplaceObject(widgetReference.ObjectNumber,
                 ReplaceMany(widget, replacements,
-                    widgetReference.Equals(fieldReference) ? [RichValueName] : []));
+                    widgetReference.Equals(fieldReference) ? removedFieldKeys : []));
         }
         if (!widgets.Any(widget => widget.Reference.Equals(fieldReference)))
         {
@@ -3225,8 +4528,10 @@ public sealed class PdfIncrementalPageEditor
                 };
             if (overriddenAppearance is not null)
                 fieldReplacements[DefaultAppearanceName] = overriddenAppearance;
+            if (replacedStyle is not null)
+                fieldReplacements[DefaultStyleName] = replacedStyle;
             update.ReplaceObject(fieldReference.ObjectNumber,
-                ReplaceMany(field, fieldReplacements, [RichValueName]));
+                ReplaceMany(field, fieldReplacements, removedFieldKeys));
         }
 
         void Collect(PdfIndirectReference reference, PdfDictionary candidate, int depth)
@@ -3362,19 +4667,27 @@ public sealed class PdfIncrementalPageEditor
 
     private static bool IsKillerPdfIdentityFont(AppearanceFontResource font)
     {
-        if (!font.Dictionary.TryGetValue(EncodingName, out PdfObject? value)
-            || ResolveValue(font.Document, value) is not PdfStream stream) return false;
-        return Encoding.ASCII.GetString(PdfStreamDecoder.Decode(stream))
-            .Contains("/CMapName /KillerPDF-Identity", StringComparison.Ordinal);
+        if (!font.Dictionary.TryGetValue(EncodingName, out PdfObject? value)) return false;
+        return ResolveValue(font.Document, value) switch
+        {
+            PdfName name => name.ValueAsLatin1() == "Identity-H",
+            PdfStream stream => Encoding.ASCII.GetString(PdfStreamDecoder.Decode(stream))
+                .Contains("/CMapName /KillerPDF-Identity", StringComparison.Ordinal),
+            _ => false
+        };
     }
 
     private static bool CMapCovers(
         AppearanceFontResource source, AppearanceFontResource destination, PdfName key)
     {
         if (!(source.Dictionary.TryGetValue(key, out PdfObject? sourceValue)
-            && destination.Dictionary.TryGetValue(key, out PdfObject? destinationValue)
-            && ResolveValue(source.Document, sourceValue) is PdfStream sourceStream
-            && ResolveValue(destination.Document, destinationValue) is PdfStream destinationStream))
+            && destination.Dictionary.TryGetValue(key, out PdfObject? destinationValue))) return false;
+        PdfObject required = ResolveValue(source.Document, sourceValue);
+        PdfObject available = ResolveValue(destination.Document, destinationValue);
+        if (required is PdfName requiredName && available is PdfName availableName)
+            return requiredName.ValueAsLatin1() == "Identity-H"
+                && availableName.ValueAsLatin1() == "Identity-H";
+        if (required is not PdfStream sourceStream || available is not PdfStream destinationStream)
             return false;
         return CMapBytesCover(PdfStreamDecoder.Decode(sourceStream),
             PdfStreamDecoder.Decode(destinationStream));
@@ -3397,7 +4710,8 @@ public sealed class PdfIncrementalPageEditor
         value is PdfIndirectReference reference ? document.Resolve(reference) : value;
 
     private PdfString OverrideDefaultAppearance(
-        PdfDictionary field, PdfDictionary form, string fieldName, double fontSize)
+        PdfDictionary field, PdfDictionary form, string fieldName,
+        double? fontSize, PdfRgbColor? textColor)
     {
         PdfObject value = field.TryGetValue(DefaultAppearanceName, out PdfObject? fieldValue)
             ? fieldValue
@@ -3415,9 +4729,63 @@ public sealed class PdfIncrementalPageEditor
         if (tf < 2)
             throw new InvalidOperationException(
                 $"The text field '{fieldName}' /DA value has no valid font selection.");
-        tokens[tf - 1] = fontSize.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        if (fontSize.HasValue)
+            tokens[tf - 1] = fontSize.Value.ToString(
+                "R", System.Globalization.CultureInfo.InvariantCulture);
+        if (textColor is not null)
+        {
+            int rg = Array.LastIndexOf(tokens, "rg");
+            string red = textColor.Value.Red.ToString(
+                "R", System.Globalization.CultureInfo.InvariantCulture);
+            string green = textColor.Value.Green.ToString(
+                "R", System.Globalization.CultureInfo.InvariantCulture);
+            string blue = textColor.Value.Blue.ToString(
+                "R", System.Globalization.CultureInfo.InvariantCulture);
+            if (rg >= 3)
+            {
+                tokens[rg - 3] = red;
+                tokens[rg - 2] = green;
+                tokens[rg - 1] = blue;
+            }
+            else
+                tokens = [.. tokens, red, green, blue, "rg"];
+        }
         return new PdfString(Encoding.Latin1.GetBytes(string.Join(' ', tokens)),
             PdfStringForm.Literal);
+    }
+
+    // The underline and strikethrough a /DS default style string asks for through CSS text-decoration.
+    internal static (bool Underline, bool StrikeThrough) TextDecorationsOf(string? style)
+    {
+        foreach (string declaration in (style ?? string.Empty).Split(';'))
+        {
+            int colon = declaration.IndexOf(':');
+            if (colon < 0 || !declaration[..colon].Trim().Equals("text-decoration", StringComparison.OrdinalIgnoreCase))
+                continue;
+            string value = declaration[(colon + 1)..];
+            return (value.Contains("underline", StringComparison.OrdinalIgnoreCase),
+                value.Contains("line-through", StringComparison.OrdinalIgnoreCase));
+        }
+        return (false, false);
+    }
+
+    // A /DS string with its text-decoration declaration replaced, and its other declarations kept.
+    private static string WithTextDecorations(string? style, bool underline, bool strikeThrough)
+    {
+        var declarations = (style ?? string.Empty).Split(';')
+            .Select(declaration => declaration.Trim())
+            .Where(declaration => declaration.Length > 0 && !(declaration.IndexOf(':') is var colon and > 0
+                && declaration[..colon].Trim().Equals("text-decoration", StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        string decoration = (underline, strikeThrough) switch
+        {
+            (true, true) => "underline line-through",
+            (true, false) => "underline",
+            (false, true) => "line-through",
+            _ => string.Empty
+        };
+        if (decoration.Length > 0) declarations.Add("text-decoration: " + decoration);
+        return string.Join("; ", declarations);
     }
 
     private long FieldFlags(PdfDictionary field, string fieldName)
@@ -3487,6 +4855,9 @@ public sealed class PdfIncrementalPageEditor
                 && TryUnit(tokens[index - 2], out double green)
                 && TryUnit(tokens[index - 1], out double blue))
                 color = new PdfRgbColor(red, green, blue);
+            if (tokens[index] == "g" && index >= 1
+                && TryUnit(tokens[index - 1], out double gray))
+                color = new PdfRgbColor(gray, gray, gray);
         }
         return (size ?? throw new InvalidOperationException(
             $"The text field '{fieldName}' /DA value has no valid font size."), color);
@@ -3519,12 +4890,16 @@ public sealed class PdfIncrementalPageEditor
     {
         PdfRgbColor? background = null;
         PdfRgbColor? border = null;
+        bool markedTransparent = false;
         if (widget.TryGetValue(AppearanceCharacteristicsName, out PdfObject? mkValue))
         {
             PdfDictionary mk = ResolveDictionary(
                 _document, mkValue, $"The text field '{fieldName}' /MK value");
             background = OptionalRgb(mk, Name("BG"), fieldName);
             border = OptionalRgb(mk, Name("BC"), fieldName);
+            // An empty /BG says the field is clear on purpose; regenerating it must keep saying so.
+            markedTransparent = mk.TryGetValue(Name("BG"), out PdfObject? backgroundValue)
+                && ResolveCatalogValue(_document, backgroundValue, $"The text field '{fieldName}' /MK /BG value") is PdfArray { Count: 0 };
         }
         double width = 1;
         PdfFormFieldBorderStyle style = PdfFormFieldBorderStyle.Solid;
@@ -3564,7 +4939,8 @@ public sealed class PdfIncrementalPageEditor
             TextColor = textColor,
             BorderWidth = width,
             BorderStyle = style,
-            DashPattern = dash
+            DashPattern = dash,
+            MarkedTransparent = markedTransparent
         };
     }
 
@@ -3745,15 +5121,47 @@ public sealed class PdfIncrementalPageEditor
         PdfDictionary states = ResolveDictionary(
             _document, normalValue, $"The checkbox field '{fieldName}' normal appearance");
         PdfName off = Name("Off");
-        if (!states.ContainsKey(off))
-            throw new InvalidOperationException(
-                $"The checkbox field '{fieldName}' has no /Off appearance state.");
         if (!isChecked) return off;
         PdfName[] onStates = [.. states.Keys.Where(name => !name.Equals(off))];
         if (onStates.Length != 1)
             throw new InvalidOperationException(
                 $"The checkbox field '{fieldName}' does not define exactly one on appearance state.");
         return onStates[0];
+    }
+
+    private void EnforceCertificationPermissions()
+    {
+        PdfSignatureCertificationPermission? permission = PdfSignatureReader.ReadCertificationPermission(_document);
+        bool valueOnly = _formValuesChanged && !_orderChanged && !_rotationChanged
+            && !_pageGeometryChanged && !_pagePresentationChanged && !_catalogPresentationChanged
+            && _textFieldValues.Values.All(value => !value.HasBackgroundColor && value.AppearanceStyle is null
+                && value.Border is null);
+        if (permission.HasValue && (permission == PdfSignatureCertificationPermission.NoChanges || !valueOnly))
+            throw new InvalidOperationException("The document certification signature prohibits these changes.");
+        if (!_formValuesChanged) return;
+
+        var changed = _checkBoxValues.Keys.Concat(_radioButtonValues.Keys).Concat(_textFieldValues.Keys)
+            .Concat(_choiceFieldValues.Keys).Concat(_resetFieldValues.Keys).ToHashSet(StringComparer.Ordinal);
+        foreach (PdfSignatureInfo signature in PdfSignatureReader.Read(_document).Where(signature => signature.IsSigned))
+        {
+            if (signature.FieldLockPermission == PdfSignatureLockPermission.NoChanges)
+                throw new InvalidOperationException("A signed field lock prohibits subsequent changes.");
+            if (signature.FieldLockAction is not { } action) continue;
+            foreach (string field in changed)
+            {
+                bool listed = signature.LockedFields?.Any(name => field == name
+                    || field.StartsWith(name + ".", StringComparison.Ordinal)) == true;
+                bool locked = action == PdfSignatureLockAction.All
+                    || action == PdfSignatureLockAction.Include && listed
+                    || action == PdfSignatureLockAction.Exclude && !listed;
+                if (locked) throw new InvalidOperationException($"The signed field lock prohibits changing '{field}'.");
+            }
+        }
+        if (permission.HasValue)
+            for (int page = 0; page < _pages.Count; page++)
+                foreach (PdfFormWidgetInfo widget in PdfFormWidgetReader.ReadPage(_document, page))
+                    if ((widget.Flags & 1) != 0 && changed.Contains(widget.FieldName))
+                        throw new InvalidOperationException($"The certified field '{widget.FieldName}' is read-only.");
     }
 
     private void EnforcePasswordPermissions()
@@ -3775,6 +5183,10 @@ public sealed class PdfIncrementalPageEditor
         if (_catalogPresentationChanged && !permissions.AllowDocumentModification)
             throw new InvalidOperationException(
                 "The PDF user password does not permit catalog-presentation modification.");
+        // ISO 32000-1 Table 22: bit 6 (annotations) permits filling, and bit 9 permits it on its own.
+        if (_formValuesChanged && !permissions.AllowFormFilling && !permissions.AllowAnnotationModification)
+            throw new InvalidOperationException(
+                "The PDF user password does not permit filling in form fields.");
     }
 
     private static void EnforceSourceCopyPermission(PdfDocument source)
@@ -3812,6 +5224,7 @@ public sealed class PdfIncrementalPageEditor
                      || page.RemoveThumbnail
                      || page.ReplaceAnnotations
                      || page.ContentUpdate != PageContentUpdate.None
+                     || page.ReplacementResources is not null
                      || page.TypedOverlays.Count > 0))
         {
             PdfPageTreeEntry entry = state.Entry
@@ -3837,6 +5250,8 @@ public sealed class PdfIncrementalPageEditor
                 replacements[ThumbnailName] = AddImage(update, state.Thumbnail, images);
             if (state.ReplaceAnnotations && state.Annotations is not null)
                 replacements[AnnotsName] = state.Annotations;
+            if (state.ReplacementResources is not null)
+                replacements[Name("Resources")] = state.ReplacementResources;
             var removals = new List<PdfName>();
             foreach (PdfName name in state.RemovedPageBoxes) removals.Add(name);
             if (state.RemoveUserUnit) removals.Add(UserUnitName);
@@ -3892,15 +5307,22 @@ public sealed class PdfIncrementalPageEditor
         replacements[ContentsName] = new PdfArray(items);
     }
 
+    private PdfIncrementalUpdateBuilder? _overlayImportUpdate;
+    private readonly Dictionary<PdfDocument, PdfObjectGraphImporter> _overlayImporters =
+        new(ReferenceEqualityComparer.Instance);
+    // An authored document can hold the overlays of many pages; its page tree is read once.
+    private readonly Dictionary<PdfDocument, PdfPageTree> _overlayTrees = new(ReferenceEqualityComparer.Instance);
+
     private void ApplyTypedOverlays(
         PdfIncrementalUpdateBuilder update, PageState state, PdfDictionary page,
         Dictionary<PdfName, PdfObject> replacements)
     {
         if (state.TypedOverlays.Count == 0) return;
 
-        PdfObject? resourcesValue = page.TryGetValue(Name("Resources"), out PdfObject? direct)
-            ? direct
-            : state.Entry!.InheritedValues.GetValueOrDefault(Name("Resources"));
+        PdfObject? resourcesValue = state.ReplacementResources
+            ?? (page.TryGetValue(Name("Resources"), out PdfObject? direct)
+                ? direct
+                : state.Entry!.InheritedValues.GetValueOrDefault(Name("Resources")));
         PdfDictionary resources = resourcesValue is null
             ? new PdfDictionary([])
             : ResolveCatalogValue(_document, resourcesValue, "A page /Resources value")
@@ -3917,29 +5339,41 @@ public sealed class PdfIncrementalPageEditor
         foreach (TypedOverlay pendingOverlay in state.TypedOverlays)
         {
             PdfDocument overlay = pendingOverlay.Document;
-            PdfPageTreeEntry overlayPage = AssertSinglePage(overlay);
+            if (!_overlayTrees.TryGetValue(overlay, out PdfPageTree? overlayTree))
+                _overlayTrees.Add(overlay, overlayTree = PdfPageTree.Read(overlay));
+            PdfPageTreeEntry overlayPage = overlayTree.Pages[pendingOverlay.PageIndex];
             PdfObject overlayResources = overlayPage.InheritedValues.TryGetValue(
                     Name("Resources"), out PdfObject? inheritedResources)
                 ? inheritedResources
                 : new PdfDictionary([]);
-            if (!overlayPage.Dictionary.TryGetValue(ContentsName, out PdfObject? contentsValue)
-                || ResolveCatalogValue(overlay, contentsValue,
-                    "A typed overlay /Contents value") is not PdfStream contents)
-                throw new InvalidOperationException(
-                    "A typed overlay page must contain one content stream.");
+            byte[] overlayContent = overlayPage.Dictionary.TryGetValue(
+                ContentsName, out PdfObject? contentsValue)
+                ? DecodePageContent(overlay, contentsValue)
+                : [];
 
             bool tagged = pendingOverlay.Description is not null && _tree.Catalog.ContainsKey(StructTreeRootName);
-            byte[] overlayBytes = PdfStreamDecoder.Decode(contents, overlay.Resolve, 64 * 1024 * 1024);
             if (tagged)
-                overlayBytes = [.. "/Figure <</MCID 0>> BDC\n"u8, .. overlayBytes, .. "\nEMC\n"u8];
+                overlayContent = [.. "/Figure <</MCID 0>> BDC\n"u8, .. overlayContent, .. "\nEMC\n"u8];
+
             var form = new PdfStream(Dictionary(
                 ("Type", Name("XObject")),
                 ("Subtype", Name("Form")),
                 ("FormType", new PdfInteger(1)),
-                ("BBox", overlayPage.InheritedValues[MediaBoxName]),
+                ("BBox", pendingOverlay.SourceBounds is { } bounds
+                    ? new PdfArray([Number(bounds.Left), Number(bounds.Bottom),
+                        Number(bounds.Right), Number(bounds.Top)])
+                    : OverlayBox(overlayPage, pendingOverlay.SourceBox)),
                 ("Resources", overlayResources)),
-                overlayBytes);
-            var importer = new PdfObjectGraphImporter(overlay, update, []);
+                overlayContent);
+            // Overlays cut from the same document share one importer, so the fonts and images
+            // they have in common are written once rather than once per page.
+            if (!ReferenceEquals(_overlayImportUpdate, update))
+            {
+                _overlayImportUpdate = update;
+                _overlayImporters.Clear();
+            }
+            if (!_overlayImporters.TryGetValue(overlay, out PdfObjectGraphImporter? importer))
+                _overlayImporters.Add(overlay, importer = new PdfObjectGraphImporter(overlay, update, []));
             PdfIndirectReference formReference = update.AddObject(importer.Import(form));
             if (tagged)
                 _taggedOverlays.Add((formReference, state.Entry!.Reference, pendingOverlay.Description!));
@@ -3949,8 +5383,31 @@ public sealed class PdfIncrementalPageEditor
             do resourceName = Name($"KPO{suffix++}");
             while (xObjectEntries.ContainsKey(resourceName));
             xObjectEntries.Add(resourceName, formReference);
-            if (pendingOverlay.Artifact) invocation.Write("/Artifact BMC\n"u8);
-            invocation.Write("q /"u8);
+            if (pendingOverlay.Marker is not null)
+            {
+                invocation.Write("/Artifact "u8);
+                invocation.Write(PdfObjectWriter.Write(new PdfDictionary([
+                    new KeyValuePair<PdfName, PdfObject>(
+                        Name("KillerPDFPageFurniture"),
+                        new PdfString(Encoding.UTF8.GetBytes(pendingOverlay.Marker),
+                            PdfStringForm.Literal))])));
+                invocation.Write(" BDC\n"u8);
+            }
+            else if (pendingOverlay.Artifact) invocation.Write("/Artifact BMC\n"u8);
+            invocation.Write("q"u8);
+            if (pendingOverlay is not { A: 1, B: 0, C: 0, D: 1, E: 0, F: 0 })
+            {
+                invocation.WriteByte((byte)'\n');
+                foreach (double component in new[] { pendingOverlay.A, pendingOverlay.B,
+                             pendingOverlay.C, pendingOverlay.D, pendingOverlay.E, pendingOverlay.F })
+                {
+                    invocation.Write(PdfObjectWriter.Write(new PdfReal(component)));
+                    invocation.WriteByte((byte)' ');
+                }
+                invocation.Write("cm\n"u8);
+            }
+            else invocation.WriteByte((byte)' ');
+            invocation.Write("/"u8);
             invocation.Write(resourceName.Bytes.Span);
             invocation.Write(" Do Q\n"u8);
             if (pendingOverlay.Artifact) invocation.Write("EMC\n"u8);
@@ -3964,17 +5421,51 @@ public sealed class PdfIncrementalPageEditor
 
         byte[] commands = invocation.ToArray();
         state.Content = state.Content is null ? commands : [.. state.Content, .. commands];
-        state.ContentUpdate = state.ContentUpdate is PageContentUpdate.None or PageContentUpdate.ArtifactAppend
-            && state.TypedOverlays.All(overlay => overlay.Artifact || overlay.Description is not null)
-                ? PageContentUpdate.ArtifactAppend : PageContentUpdate.Append;
+        if (state.ContentUpdate != PageContentUpdate.Replace)
+            state.ContentUpdate = (state.ContentUpdate is PageContentUpdate.None
+                    or PageContentUpdate.ArtifactAppend)
+                && state.TypedOverlays.All(overlay => overlay.Artifact || overlay.Description is not null)
+                    ? PageContentUpdate.ArtifactAppend : PageContentUpdate.Append;
         state.IsolateExistingContent = true;
 
-        static PdfPageTreeEntry AssertSinglePage(PdfDocument document)
+        static byte[] DecodePageContent(PdfDocument document, PdfObject value)
         {
-            PdfPageTree tree = PdfPageTree.Read(document);
-            if (tree.Pages.Count != 1)
-                throw new InvalidOperationException("A typed overlay must contain exactly one page.");
-            return tree.Pages[0];
+            PdfObject resolved = ResolveCatalogValue(
+                document, value, "An imported overlay /Contents value");
+            if (resolved is PdfStream stream)
+                return PdfStreamDecoder.Decode(stream, document.Resolve, 64 * 1024 * 1024);
+            if (resolved is not PdfArray streams)
+                throw new InvalidOperationException(
+                    "An imported overlay /Contents value is not a stream or stream array.");
+            using var output = new MemoryStream();
+            foreach (PdfObject item in streams)
+            {
+                PdfStream part = ResolveCatalogValue(
+                    document, item, "An imported overlay content item") as PdfStream
+                    ?? throw new InvalidOperationException(
+                        "An imported overlay content item is not a stream.");
+                output.Write(PdfStreamDecoder.Decode(
+                    part, document.Resolve, 64 * 1024 * 1024));
+                output.WriteByte((byte)'\n');
+            }
+            return output.ToArray();
+        }
+
+        static PdfObject OverlayBox(PdfPageTreeEntry page, PdfPageBox box)
+        {
+            PdfObject crop = page.InheritedValues.TryGetValue(CropBoxName, out PdfObject? value)
+                ? value : page.InheritedValues[MediaBoxName];
+            return box switch
+            {
+                PdfPageBox.Crop => crop,
+                PdfPageBox.Bleed => page.Dictionary.TryGetValue(Name("BleedBox"), out value)
+                    ? value : crop,
+                PdfPageBox.Trim => page.Dictionary.TryGetValue(Name("TrimBox"), out value)
+                    ? value : crop,
+                PdfPageBox.Art => page.Dictionary.TryGetValue(Name("ArtBox"), out value)
+                    ? value : crop,
+                _ => throw new ArgumentOutOfRangeException(nameof(box))
+            };
         }
     }
 
@@ -4028,7 +5519,10 @@ public sealed class PdfIncrementalPageEditor
                 importer.SeedPage(state.ImportedEntry!.Reference, references[state]);
                 importers[state] = importer;
             }
+            RenameDuplicateAnnotations(group, importer);
         }
+        PrepareImportedForms(importedGroups, importers);
+        MoveWidgets(update, references);
         var kids = new PdfArray(_pages.Select(page => (PdfObject)references[page]));
         update.SetObject(newRoot, Dictionary(
             ("Type", Name("Pages")), ("Kids", kids), ("Count", new PdfInteger(_pages.Count))));
@@ -4058,9 +5552,11 @@ public sealed class PdfIncrementalPageEditor
         AddImportedEmbeddedFiles(importedGroups, importers, catalogReplacements);
         AddImportedNameTreeCategories(importedGroups, importers, catalogReplacements);
         AddPendingAttachments(update, catalogReplacements);
-        PreserveIndirectCatalogDictionary(
-            update, NamesName, catalogReplacements,
-            "The destination catalog /Names value");
+        bool removeNames = RemoveDocumentJavaScript(catalogReplacements);
+        if (!removeNames)
+            PreserveIndirectCatalogDictionary(
+                update, NamesName, catalogReplacements,
+                "The destination catalog /Names value");
         AddImportedLegacyDestinations(
             importedGroups, importers, catalogReplacements, references);
         AddImportedOutlines(
@@ -4068,11 +5564,15 @@ public sealed class PdfIncrementalPageEditor
         bool removePageLabels = AddPageLabels(importedGroups, catalogReplacements);
         AddCatalogPresentationChanges(catalogReplacements, references);
         AddMetadata(update, catalogReplacements);
+        if (_documentLanguage is not null)
+            catalogReplacements[LanguageName] = TextString(_documentLanguage);
         AddOutputIntent(update, catalogReplacements);
         if (_replacementAcroForm is not null)
             catalogReplacements[AcroFormName] = _replacementAcroForm;
+        if (_removeXfa && _authoredForms.Count == 0) RemoveXfa(catalogReplacements);
         ApplyRequiredVersionUpgrade(catalogReplacements, importedGroups);
         var catalogRemovals = new List<PdfName>();
+        if (removeNames) catalogRemovals.Add(NamesName);
         if (removePageLabels) catalogRemovals.Add(PageLabelsName);
         if (_clearOpenAction) catalogRemovals.Add(OpenActionName);
         if (_clearPageLayout) catalogRemovals.Add(PageLayoutName);
@@ -4082,13 +5582,15 @@ public sealed class PdfIncrementalPageEditor
         if (_clearMetadata)
         {
             catalogRemovals.Add(MetadataName);
-            catalogRemovals.Add(LanguageName);
+            if (_documentLanguage is null) catalogRemovals.Add(LanguageName);
         }
         if (_removeCatalogAssociatedFiles)
             catalogRemovals.Add(AssociatedFilesName);
-        if (_clearOutlines && _bookmarks.Count == 0)
+        if ((_clearOutlines && _bookmarks.Count == 0)
+            || (_dropTargetOutline && !catalogReplacements.ContainsKey(OutlinesName)))
             catalogRemovals.Add(OutlinesName);
-        if (_metadata is not null && _metadata.Language is null)
+        if (_metadata is not null && _metadata.Language is null
+            && _documentLanguage is null && !PreservesInfoKey("Lang"))
             catalogRemovals.Add(LanguageName);
         if (_removeAcroForm)
         {
@@ -4103,8 +5605,16 @@ public sealed class PdfIncrementalPageEditor
         {
             if (state.ImportedEntry is not null)
             {
-                BuildImportedPage(
-                    update, state, references[state], newRoot, importers[state], images);
+                try
+                {
+                    BuildImportedPage(
+                        update, state, references[state], newRoot, importers[state], images);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+                {
+                    FailedImportSource = state.ImportedDocument;
+                    throw;
+                }
                 continue;
             }
             if (state.Entry is null)
@@ -4190,28 +5700,18 @@ public sealed class PdfIncrementalPageEditor
         IReadOnlyDictionary<PageState, PdfObjectGraphImporter> importers,
         Dictionary<PdfName, PdfObject> catalogReplacements)
     {
-        PageState[][] sourceFormGroups = [.. importedGroups.Where(group =>
-            group[0].ImportedTree!.Catalog.ContainsKey(AcroFormName))];
         var formGroupList = new List<PageState[]>();
         var pruningPlans = new Dictionary<PageState[], FormPruningPlan>();
-        foreach (PageState[] group in sourceFormGroups)
+        foreach (PageState[] group in importedGroups)
         {
-            PdfPageTree tree = group[0].ImportedTree!;
-            if (IsCompleteImport(group, tree))
+            if (!_importedForms.TryGetValue(importers[group[0]], out ImportedForm? imported))
             {
+                // An authored field arrives in a document of its own, complete.
+                if (!IsAuthoredForm(group)) continue;
                 formGroupList.Add(group);
                 continue;
             }
-            PdfDocument source = group[0].ImportedDocument!;
-            HashSet<(int ObjectNumber, int Generation)> selectedWidgets =
-                SelectedWidgetReferences(source, group);
-            if (selectedWidgets.Count == 0) continue;
-            PdfDictionary form = ResolveDictionary(
-                source, tree.Catalog[AcroFormName], "The source /AcroForm");
-            FormPruningPlan plan = BuildFormPruningPlan(
-                source, form, selectedWidgets);
-            pruningPlans.Add(group, plan);
-            importers[group[0]].AddSourceObjectOverrides(plan.RewrittenObjects);
+            if (imported.Pruning is not null) pruningPlans.Add(group, imported.Pruning);
             formGroupList.Add(group);
         }
         PageState[][] formGroups = [.. formGroupList];
@@ -4247,8 +5747,7 @@ public sealed class PdfIncrementalPageEditor
         {
             ValidateAcroFormScalars(document, form, "A source /AcroForm");
             var fieldReferences = new HashSet<(int ObjectNumber, int Generation)>();
-            AddFieldNames(document, form, new HashSet<string>(StringComparer.Ordinal),
-                retainedReferences: fieldReferences);
+            ReadFieldNames(document, form, retainedReferences: fieldReferences);
             ValidateScalar(DefaultAppearanceName, item => item is PdfString, "a string");
             ValidateScalar(NeedAppearancesName, item => item is PdfBoolean, "boolean");
             ValidateScalar(SignatureFlagsName, item => item is PdfInteger, "an integer");
@@ -4350,13 +5849,15 @@ public sealed class PdfIncrementalPageEditor
         PdfName[] supportedFormKeys =
             [FieldsName, DefaultResourcesName, DefaultAppearanceName, NeedAppearancesName,
                 SignatureFlagsName, CalculationOrderName, QuaddingName];
-        if (formsToMerge.Any(item => item.Form.ContainsKey(XfaName)))
+        if (formsToMerge.Any(item => item.Form.ContainsKey(XfaName)
+            && (!_removeXfa || !ReferenceEquals(item.Document, _document))))
             throw new NotSupportedException(
                 "Merging AcroForms containing XFA packets is not supported because their templates and datasets cannot be combined safely.");
         var extensionEntries = new Dictionary<PdfName, PdfObject>();
         if (targetForm is not null)
             foreach (var entry in targetForm.Where(entry =>
-                         !supportedFormKeys.Contains(entry.Key)))
+                         !supportedFormKeys.Contains(entry.Key)
+                         && (!_removeXfa || !entry.Key.Equals(XfaName))))
             {
                 ValidateFormExtensionValue(
                     _document, entry.Key, entry.Value, "destination");
@@ -4385,7 +5886,6 @@ public sealed class PdfIncrementalPageEditor
         var procedureSets = new List<PdfObject>();
         var usedProcedureSets = new HashSet<PdfName>();
         var usedResourceNames = new HashSet<PdfName>();
-        int nextResource = 1;
 
         if (targetForm is not null)
         {
@@ -4393,8 +5893,9 @@ public sealed class PdfIncrementalPageEditor
                 "The destination /AcroForm");
             var targetFieldReferences =
                 new HashSet<(int ObjectNumber, int Generation)>();
-            AddFieldNames(_document, targetForm, fieldNames,
-                retainedReferences: targetFieldReferences);
+            fieldNames.UnionWith(ReadFieldNames(_document, targetForm,
+                    retainedReferences: targetFieldReferences)
+                .Where(field => field.Terminal).Select(field => field.Path));
             AddCalculationOrder(_document, targetForm, targetFieldReferences,
                 importer: null, rejectNull: true,
                 "The destination /AcroForm /CO value");
@@ -4415,23 +5916,19 @@ public sealed class PdfIncrementalPageEditor
                 "The source /AcroForm");
             var sourceFieldReferences =
                 new HashSet<(int ObjectNumber, int Generation)>();
-            AddFieldNames(source, form, fieldNames,
-                isPartial ? pruningPlan!.RewrittenObjects : null,
-                sourceFieldReferences);
-            var renames = new Dictionary<PdfName, PdfName>();
             PdfObjectGraphImporter importer = importers[group[0]];
-            PrepareResourceNames(source, form, renames);
-            PdfString? defaultAppearance = form.TryGetValue(
-                DefaultAppearanceName, out PdfObject? da)
-                    ? ResolveCatalogValue(source, da,
-                        "A source /AcroForm /DA value") as PdfString : null;
-            PdfInteger? defaultQuadding = form.TryGetValue(
-                QuaddingName, out PdfObject? q)
-                    ? ResolveCatalogValue(source, q,
-                        "A source /AcroForm /Q value") as PdfInteger : null;
-            importer.AddDictionaryTransform((_, dictionary) =>
-                TransformFormDictionary(dictionary, renames, defaultAppearance,
-                    defaultQuadding, importer.ResolveImportedSourceValue));
+            _importedForms.TryGetValue(importer, out ImportedForm? imported);
+            foreach (NamedField field in ReadFieldNames(source, form,
+                         isPartial ? pruningPlan!.RewrittenObjects : null,
+                         sourceFieldReferences).Where(field => field.Terminal))
+                // The caller picked an authored field's name and will use it, so it is never changed here.
+                if (!fieldNames.Add(imported is not null
+                        && imported.Renamed.TryGetValue(field.Path, out string? renamed) ? renamed : field.Path)
+                    && IsAuthoredForm(group))
+                    throw new NotSupportedException(
+                        "Merged AcroForms must have unique field names.");
+            Dictionary<PdfName, PdfName> renames = imported?.ResourceNames
+                ?? UseFormDefaults(source, form, importer, sourceFieldReferences, usedResourceNames);
             if (!isPartial)
                 foreach (var entry in form.Where(entry =>
                              !supportedFormKeys.Contains(entry.Key)))
@@ -4537,24 +6034,6 @@ public sealed class PdfIncrementalPageEditor
                     $"The {owner} /AcroForm /{key.ValueAsLatin1()} extension") is PdfNull)
                 throw new InvalidOperationException(
                     $"The {owner} /AcroForm /{key.ValueAsLatin1()} extension resolves to null.");
-        }
-
-        void PrepareResourceNames(PdfDocument document, PdfDictionary form,
-            IDictionary<PdfName, PdfName> renames)
-        {
-            if (!form.TryGetValue(DefaultResourcesName, out PdfObject? value)) return;
-            PdfDictionary resources = ResolveDictionary(document, value, "An /AcroForm /DR value");
-            foreach (PdfName resourceName in resources.Where(category =>
-                         !category.Key.Equals(Name("ProcSet"))).SelectMany(category =>
-                         ResolveDictionary(document, category.Value, "An /AcroForm resource category").Keys)
-                .Distinct())
-            {
-                PdfName replacement;
-                do replacement = Name($"KPF{nextResource++}");
-                while (usedResourceNames.Contains(replacement));
-                renames[resourceName] = replacement;
-                usedResourceNames.Add(replacement);
-            }
         }
 
         void AddResources(PdfDocument document, PdfDictionary form,
@@ -4801,10 +6280,92 @@ public sealed class PdfIncrementalPageEditor
         return new PdfString(bytes, value.Form);
     }
 
+    /// <summary>
+    /// The top fields of page widgets that the /Fields tree never reached (#466: a stale /Fields list beside
+    /// widgets still on the pages). The widget reader names them by their own /T chain, so the editor walks
+    /// them under that same name.
+    /// </summary>
+    private List<(PdfIndirectReference Reference, string? ParentName)> UnlistedFieldRoots(
+        HashSet<(int ObjectNumber, int Generation)> visited)
+    {
+        var roots = new List<(PdfIndirectReference, string?)>();
+        var seen = new HashSet<(int, int)>();
+        foreach (PageState state in _pages.Where(page => page.Entry is not null))
+        {
+            if (!state.Entry!.Dictionary.TryGetValue(AnnotsName, out PdfObject? annotations)) continue;
+            foreach (PdfObject item in ResolveArray(_document, annotations, "A page /Annots value"))
+            {
+                var (value, reference) = ResolveOutlineWithIdentity(_document, item, "A page annotation");
+                if (reference is null || value is not PdfDictionary annotation
+                    || !annotation.TryGetValue(SubtypeName, out PdfObject? subtype)
+                    || ResolveCatalogValue(_document, subtype, "A page annotation /Subtype value") is not PdfName name
+                    || !name.Equals(WidgetName)
+                    || visited.Contains((reference.ObjectNumber, reference.Generation)))
+                    continue;
+                PdfIndirectReference root = reference;
+                PdfDictionary current = annotation;
+                PdfDictionary? listedParent = null;
+                var chain = new HashSet<(int, int)> { (reference.ObjectNumber, reference.Generation) };
+                for (int depth = 0; depth < 256
+                    && current.TryGetValue(ParentName, out PdfObject? parentValue); depth++)
+                {
+                    var (parent, parentReference) = ResolveOutlineWithIdentity(_document, parentValue, "A form field parent");
+                    if (parentReference is null || parent is not PdfDictionary parentField
+                        || !chain.Add((parentReference.ObjectNumber, parentReference.Generation)))
+                        break;
+                    if (visited.Contains((parentReference.ObjectNumber, parentReference.Generation)))
+                    {
+                        listedParent = parentField;
+                        break;
+                    }
+                    root = parentReference;
+                    current = parentField;
+                }
+                // A field whose parent was already walked keeps that parent's name in front of its own.
+                if (seen.Add((root.ObjectNumber, root.Generation)))
+                    roots.Add((root, listedParent is null ? null : QualifiedFieldName(listedParent)));
+            }
+        }
+        return roots;
+    }
+
+    // The /T parts from the top of the field tree down to this field, joined with periods.
+    private string? QualifiedFieldName(PdfDictionary field)
+    {
+        var parts = new List<string>();
+        var chain = new HashSet<PdfDictionary>(ReferenceEqualityComparer.Instance);
+        PdfDictionary? current = field;
+        for (int depth = 0; current is not null && depth < 256 && chain.Add(current); depth++)
+        {
+            if (current.TryGetValue(FieldName, out PdfObject? nameValue)
+                && ResolveCatalogValue(_document, nameValue, "An AcroForm field /T value") is PdfString partial)
+                parts.Add(PdfUnicodeEncoding.DecodeTextString(partial.Bytes.Span, "An AcroForm field /T value"));
+            current = current.TryGetValue(ParentName, out PdfObject? parentValue)
+                ? ResolveOutlineWithIdentity(_document, parentValue, "A form field parent").Item1 as PdfDictionary
+                : null;
+        }
+        parts.Reverse();
+        return parts.Count == 0 ? null : string.Join('.', parts);
+    }
+
     private static PdfArray FormFields(PdfDocument document, PdfDictionary form)
     {
         if (!form.TryGetValue(FieldsName, out PdfObject? value))
-            throw new InvalidOperationException("An /AcroForm has no /Fields array.");
+        {
+            foreach (PdfPageTreeEntry page in PdfPageTree.Read(document).Pages)
+            {
+                if (!page.Dictionary.TryGetValue(AnnotsName, out PdfObject? annotations)) continue;
+                foreach (PdfObject item in ResolveArray(document, annotations, "A page /Annots value"))
+                {
+                    PdfDictionary annotation = ResolveDictionary(document, item, "A page annotation");
+                    if (annotation.TryGetValue(SubtypeName, out PdfObject? subtype)
+                        && ResolveCatalogValue(document, subtype, "A page annotation /Subtype value")
+                            is PdfName name && name.Equals(WidgetName))
+                        throw new InvalidOperationException("An /AcroForm has no /Fields array for its page widgets.");
+                }
+            }
+            return new PdfArray([]);
+        }
         return ResolveArray(document, value, "An /AcroForm /Fields value");
     }
 
@@ -4943,16 +6504,188 @@ public sealed class PdfIncrementalPageEditor
         }
     }
 
-    private static void AddFieldNames(
-        PdfDocument document, PdfDictionary form, HashSet<string> names,
+    private static bool IsAuthoredForm(PageState[] group) => group[0].ImportBatchId < 0;
+
+    /// <summary>
+    /// Settles what the fields of each imported form are called before anything imports one, because tags reach
+    /// fields before the form does. Two forms that use one name are separate forms, so the incoming field gets a
+    /// new name and both keep their values. A name one form repeats itself stays shared within that form.
+    /// </summary>
+    private void PrepareImportedForms(
+        IEnumerable<PageState[]> importedGroups,
+        IReadOnlyDictionary<PageState, PdfObjectGraphImporter> importers)
+    {
+        _importedForms.Clear();
+        // Each name in use, and whether it belongs to a field that holds a value.
+        Dictionary<string, bool>? used = null;
+        var taken = new HashSet<string>(StringComparer.Ordinal);
+        var usedResourceNames = new HashSet<PdfName>();
+        foreach (PageState[] group in importedGroups)
+        {
+            PdfPageTree tree = group[0].ImportedTree!;
+            if (!tree.Catalog.TryGetValue(AcroFormName, out PdfObject? formValue)) continue;
+            PdfDocument source = group[0].ImportedDocument!;
+            PdfObjectGraphImporter importer = importers[group[0]];
+            PdfDictionary form = ResolveDictionary(source, formValue, "The source /AcroForm");
+            if (group[0].SharesForm)
+            {
+                var own = new HashSet<(int ObjectNumber, int Generation)>();
+                ReadFieldNames(source, form, retainedReferences: own);
+                own.UnionWith(SelectedWidgetReferences(source, group));
+                foreach ((int number, int generation) in own)
+                {
+                    var reference = new PdfIndirectReference(number, generation);
+                    importer.SeedReference(reference, reference);
+                }
+                continue;
+            }
+            FormPruningPlan? pruning = null;
+            if (!IsCompleteImport(group, tree))
+            {
+                HashSet<(int ObjectNumber, int Generation)> selectedWidgets =
+                    SelectedWidgetReferences(source, group);
+                if (selectedWidgets.Count == 0) continue;
+                pruning = BuildFormPruningPlan(source, form, selectedWidgets);
+                importer.AddSourceObjectOverrides(pruning.RewrittenObjects);
+                form = pruning.Form;
+            }
+            if (used is null)
+            {
+                used = new Dictionary<string, bool>(StringComparer.Ordinal);
+                if (_tree.Catalog.TryGetValue(AcroFormName, out PdfObject? targetValue))
+                {
+                    PdfDictionary targetForm = ResolveDictionary(
+                        _document, targetValue, "The destination /AcroForm");
+                    foreach (NamedField field in ReadFieldNames(_document, targetForm))
+                        Use(field.Path, field.Terminal);
+                    usedResourceNames.UnionWith(FormResourceNames(_document, targetForm));
+                }
+            }
+            var fieldReferences = new HashSet<(int ObjectNumber, int Generation)>();
+            List<NamedField> fields = ReadFieldNames(source, form, pruning?.RewrittenObjects, fieldReferences);
+            foreach (NamedField field in fields) Take(field.Path);
+            var roots = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (NamedField field in fields)
+            {
+                // A parent that only groups fields can serve both forms when the fields under it differ.
+                if (roots.ContainsKey(field.Root) || !used.TryGetValue(field.Path, out bool terminal)
+                    || !terminal && !field.Terminal) continue;
+                int number = 2;
+                while (taken.Contains($"{field.Root}_{number}")) number++;
+                roots.Add(field.Root, $"{field.Root}_{number}");
+                Take($"{field.Root}_{number}");
+            }
+            var renamed = new Dictionary<string, string>(StringComparer.Ordinal);
+            var renamedRoots = new Dictionary<(int ObjectNumber, int Generation), string>();
+            foreach (NamedField field in fields)
+            {
+                string path = field.Path;
+                if (roots.TryGetValue(field.Root, out string? root))
+                {
+                    path = root + field.Path[field.Root.Length..];
+                    renamed[field.Path] = path;
+                    if (field.IsRoot && field.Reference is PdfIndirectReference reference)
+                        renamedRoots[(reference.ObjectNumber, reference.Generation)] = root;
+                }
+                Use(path, field.Terminal);
+            }
+            // An XFA form only comes into a document without a form, whole and unchanged.
+            _importedForms.Add(importer, new ImportedForm(pruning, renamed, form.ContainsKey(XfaName)
+                ? [] : UseFormDefaults(source, form, importer, fieldReferences, usedResourceNames)));
+            if (roots.Count == 0) continue;
+            var references = new PdfFieldNameReferences(source, renamed, importer);
+            importer.AddDictionaryTransform((reference, dictionary) =>
+            {
+                string? root = null;
+                if (reference is not null)
+                    renamedRoots.TryGetValue((reference.ObjectNumber, reference.Generation), out root);
+                // A field written straight into the /Fields array has no object number to go by.
+                else if (!dictionary.ContainsKey(ParentName)
+                    && (dictionary.ContainsKey(FieldTypeName) || dictionary.ContainsKey(KidsName))
+                    && dictionary.TryGetValue(FieldName, out PdfObject? name)
+                    && importer.ResolveImportedSourceValue(name) is PdfString text)
+                    roots.TryGetValue(FieldNameText(text), out root);
+                return root is not null
+                    ? ReplaceMany(dictionary, new Dictionary<PdfName, PdfObject> { [FieldName] = TextString(root) })
+                    : references.Rewrite(dictionary);
+            });
+        }
+
+        void Use(string path, bool terminal)
+        {
+            used![path] = terminal || used.TryGetValue(path, out bool already) && already;
+            Take(path);
+        }
+
+        // A name is also spoken for when a longer one starts with it.
+        void Take(string path)
+        {
+            for (int end = path.Length; end > 0; end = path.LastIndexOf('.', end - 1))
+                if (!taken.Add(path[..end])) break;
+        }
+    }
+
+    private static IEnumerable<PdfName> FormResourceNames(PdfDocument document, PdfDictionary form) =>
+        form.TryGetValue(DefaultResourcesName, out PdfObject? value)
+            ? ResolveDictionary(document, value, "An /AcroForm /DR value")
+                .Where(category => !category.Key.Equals(Name("ProcSet")))
+                .SelectMany(category => ResolveDictionary(
+                    document, category.Value, "An /AcroForm resource category").Keys).Distinct()
+            : [];
+
+    /// <summary>Gives an incoming form's fonts names of their own, and writes the form's default font and alignment
+    /// into its fields, because the form they come into has defaults of its own.</summary>
+    private static Dictionary<PdfName, PdfName> UseFormDefaults(
+        PdfDocument source, PdfDictionary form, PdfObjectGraphImporter importer,
+        IReadOnlySet<(int ObjectNumber, int Generation)> fieldReferences, HashSet<PdfName> usedResourceNames)
+    {
+        var renames = new Dictionary<PdfName, PdfName>();
+        int next = 1;
+        foreach (PdfName resourceName in FormResourceNames(source, form))
+        {
+            PdfName replacement;
+            do replacement = Name($"KPF{next++}");
+            while (!usedResourceNames.Add(replacement));
+            renames[resourceName] = replacement;
+        }
+        PdfString? defaultAppearance = form.TryGetValue(
+            DefaultAppearanceName, out PdfObject? da)
+                ? ResolveCatalogValue(source, da,
+                    "A source /AcroForm /DA value") as PdfString : null;
+        PdfInteger? defaultQuadding = form.TryGetValue(
+            QuaddingName, out PdfObject? q)
+                ? ResolveCatalogValue(source, q,
+                    "A source /AcroForm /Q value") as PdfInteger : null;
+        importer.AddDictionaryTransform((reference, dictionary) =>
+        {
+            bool fieldRoot = !dictionary.ContainsKey(ParentName)
+                && (reference is not null
+                    ? fieldReferences.Contains((reference.ObjectNumber, reference.Generation))
+                    : dictionary.ContainsKey(FieldTypeName)
+                        || dictionary.ContainsKey(FieldName) && dictionary.ContainsKey(KidsName));
+            return TransformFormDictionary(dictionary, renames,
+                fieldRoot ? defaultAppearance : null,
+                fieldRoot ? defaultQuadding : null, importer.ResolveImportedSourceValue);
+        });
+        return renames;
+    }
+
+    // The same name can be written in more than one encoding.
+    private static string FieldNameText(PdfString name) =>
+        PdfFieldNameReferences.Decode(name.Bytes.Span) ?? Encoding.Latin1.GetString(name.Bytes.Span);
+
+    private static List<NamedField> ReadFieldNames(
+        PdfDocument document, PdfDictionary form,
         IReadOnlyDictionary<(int ObjectNumber, int Generation), PdfDictionary>? overrides = null,
         HashSet<(int ObjectNumber, int Generation)>? retainedReferences = null)
     {
+        var names = new List<NamedField>();
         var active = new HashSet<(int ObjectNumber, int Generation)>();
         var visited = new HashSet<(int ObjectNumber, int Generation)>();
-        foreach (PdfObject field in FormFields(document, form)) Visit(field, 0, []);
+        foreach (PdfObject field in FormFields(document, form)) Visit(field, 0, null);
+        return names;
 
-        void Visit(PdfObject value, int depth, IReadOnlyList<string> parentPath)
+        void Visit(PdfObject value, int depth, NamedField? parent)
         {
             if (depth > 256)
                 throw new InvalidOperationException("The AcroForm field tree is too deeply nested.");
@@ -4987,29 +6720,21 @@ public sealed class PdfIncrementalPageEditor
                     "An AcroForm field");
                 if (referenceKey.HasValue)
                     retainedReferences?.Add(referenceKey.Value);
-                var path = new List<string>(parentPath);
-                bool hasPartialName = false;
+                bool hasKids = field.TryGetValue(KidsName, out PdfObject? kidsValue);
                 if (field.TryGetValue(FieldName, out PdfObject? fieldName))
                 {
-                    PdfString name = ResolveCatalogValue(document, fieldName,
+                    string name = FieldNameText(ResolveCatalogValue(document, fieldName,
                         "An AcroForm /T value") as PdfString
-                        ?? throw new InvalidOperationException("An AcroForm /T value is not a string.");
-                    path.Add(Convert.ToBase64String(name.Bytes.Span));
-                    hasPartialName = true;
-                }
-                bool hasKids = field.TryGetValue(KidsName, out PdfObject? kidsValue);
-                if (hasPartialName && (field.ContainsKey(FieldTypeName) || !hasKids))
-                {
-                    string qualifiedName = string.Concat(path.Select(segment =>
-                        $"{segment.Length}:{segment}"));
-                    if (!names.Add(qualifiedName))
-                        throw new NotSupportedException(
-                            "Merged AcroForms must have unique field names.");
+                        ?? throw new InvalidOperationException("An AcroForm /T value is not a string."));
+                    parent = new NamedField(parent is null ? name : $"{parent.Path}.{name}",
+                        parent?.Root ?? name, parent is null,
+                        field.ContainsKey(FieldTypeName) || !hasKids, FinalReference);
+                    names.Add(parent);
                 }
                 if (hasKids)
                     foreach (PdfObject kid in ResolveArray(document, kidsValue,
                                  "An AcroForm field /Kids value"))
-                        Visit(kid, depth + 1, path);
+                        Visit(kid, depth + 1, parent);
             }
             finally
             {
@@ -5082,6 +6807,17 @@ public sealed class PdfIncrementalPageEditor
         }
     }
 
+    private void RemoveXfa(Dictionary<PdfName, PdfObject> replacements)
+    {
+        PdfObject value = replacements.TryGetValue(AcroFormName, out PdfObject? replacement)
+            ? replacement
+            : _tree.Catalog[AcroFormName];
+        PdfDictionary form = value as PdfDictionary
+            ?? ResolveDictionary(_document, value, "The document /AcroForm value");
+        replacements[AcroFormName] = new PdfDictionary(form.Where(entry =>
+            !entry.Key.Equals(XfaName)));
+    }
+
     private static void ValidateAcroFormScalars(
         PdfDocument document, PdfDictionary form, string description)
     {
@@ -5121,17 +6857,12 @@ public sealed class PdfIncrementalPageEditor
                 ?? throw new InvalidOperationException("A form field /DA value is not a string.");
             replacements[DefaultAppearanceName] = RewriteDefaultAppearance(appearance, renames);
         }
-        else if (formDefaultAppearance is not null
-            && dictionary.TryGetValue(FieldTypeName, out PdfObject? fieldType)
-            && resolve(fieldType) is PdfName type && type.ValueAsLatin1() is "Tx" or "Ch")
+        else if (formDefaultAppearance is not null)
         {
             replacements[DefaultAppearanceName] =
                 RewriteDefaultAppearance(formDefaultAppearance, renames);
         }
-        if (formDefaultQuadding is not null && !dictionary.ContainsKey(QuaddingName)
-            && dictionary.TryGetValue(FieldTypeName, out PdfObject? quaddingFieldType)
-            && resolve(quaddingFieldType) is PdfName quaddingType
-            && quaddingType.ValueAsLatin1() is "Tx" or "Ch")
+        if (formDefaultQuadding is not null && !dictionary.ContainsKey(QuaddingName))
             replacements[QuaddingName] = formDefaultQuadding;
         return replacements.Count == 0 ? dictionary : ReplaceMany(dictionary, replacements);
     }
@@ -5484,7 +7215,8 @@ public sealed class PdfIncrementalPageEditor
             var files = new List<PdfNameTreeEntry>();
             var keys = new HashSet<string>(StringComparer.Ordinal);
             if (currentNames.TryGetValue(EmbeddedFilesName, out PdfObject? targetFiles))
-                AddFiles(PdfNameTree.Read(_document, targetFiles), _document, null);
+                AddFiles(PdfNameTree.Read(_document, targetFiles, allowDuplicateKeys: true),
+                    _document, null);
             foreach (PageState[] group in completeGroups)
             {
                 PdfDocument source = group[0].ImportedDocument!;
@@ -5492,7 +7224,9 @@ public sealed class PdfIncrementalPageEditor
                 if (!TryGetNameTreeCategory(
                     source, sourceTree.Catalog, EmbeddedFilesName, out PdfObject? sourceFiles))
                     continue;
-                AddFiles(PdfNameTree.Read(source, sourceFiles!),
+                // A tree that repeats a key loses nothing: each repeat is renamed below like a
+                // key an earlier document already holds (#455).
+                AddFiles(PdfNameTree.Read(source, sourceFiles!, allowDuplicateKeys: true),
                     source, importers[group[0]]);
             }
             files.Sort((left, right) =>
@@ -5534,19 +7268,28 @@ public sealed class PdfIncrementalPageEditor
                             "An embedded-files name-tree value is not a file-specification dictionary.");
                     ValidateFileSpecification(document, entry.Value,
                         "An embedded-files name-tree value");
+                    // The first holder of a key keeps it, destination first, and every later one
+                    // takes the next free suffix, so a repeated key in either tree costs no file.
+                    // Keys compare as text, since the same name in PDFDocEncoding and UTF-16 is one name.
                     PdfString key = entry.Key;
-                    if (importer is null
-                        && !keys.Add(Convert.ToBase64String(key.Bytes.Span)))
-                        throw new NotSupportedException(
-                            "The destination embedded-files name tree contains duplicate names.");
-                    if (importer is not null)
-                    {
-                        int suffix = 2;
-                        while (!keys.Add(Convert.ToBase64String(key.Bytes.Span)))
-                            key = AppendDestinationSuffix(entry.Key, suffix++);
-                    }
+                    int suffix = 2;
+                    while (!keys.Add(FileKey(key)))
+                        key = AppendDestinationSuffix(entry.Key, suffix++);
                     files.Add(new PdfNameTreeEntry(
                         key, importer?.Import(entry.Value) ?? entry.Value));
+                }
+            }
+
+            static string FileKey(PdfString key)
+            {
+                try
+                {
+                    return "t:" + PdfUnicodeEncoding.DecodeTextString(
+                        key.Bytes.Span, "An embedded-files name-tree key");
+                }
+                catch (InvalidOperationException)
+                {
+                    return "b:" + Convert.ToBase64String(key.Bytes.Span);
                 }
             }
         }
@@ -5564,8 +7307,18 @@ public sealed class PdfIncrementalPageEditor
                 if (!sourceTree.Catalog.TryGetValue(
                     AssociatedFilesName, out PdfObject? sourceAssociated)) continue;
                 PdfDocument source = group[0].ImportedDocument!;
-                AddAssociatedFiles(source, ResolveArray(source, sourceAssociated,
-                    "The source catalog /AF value"), importers[group[0]], rejectNull: false);
+                // The source /AF only lists file specifications that pages, annotations and the
+                // embedded-files tree name too, so a value or an entry nothing can read is left out.
+                PdfArray sourceFiles;
+                try
+                {
+                    sourceFiles = ResolveArray(source, sourceAssociated, "The source catalog /AF value");
+                }
+                catch (InvalidOperationException)
+                {
+                    continue;
+                }
+                AddAssociatedFiles(source, sourceFiles, importers[group[0]], rejectNull: false);
             }
             if (associated.Count > 0)
                 catalogReplacements[AssociatedFilesName] = new PdfArray(associated);
@@ -5576,19 +7329,26 @@ public sealed class PdfIncrementalPageEditor
             {
                 foreach (PdfObject value in values)
                 {
-                    PdfObject resolved = ResolveCatalogValue(
-                        document, value, "A catalog /AF entry");
-                    if (resolved is PdfNull)
+                    try
                     {
-                        if (rejectNull)
+                        PdfObject resolved = ResolveCatalogValue(
+                            document, value, "A catalog /AF entry");
+                        if (resolved is PdfNull)
+                        {
+                            if (rejectNull)
+                                throw new InvalidOperationException(
+                                    "The destination catalog /AF array contains a null file specification.");
+                            continue;
+                        }
+                        if (resolved is not PdfDictionary)
                             throw new InvalidOperationException(
-                                "The destination catalog /AF array contains a null file specification.");
+                                "A catalog /AF entry is not a file-specification dictionary.");
+                        ValidateFileSpecification(document, value, "A catalog /AF entry");
+                    }
+                    catch (InvalidOperationException) when (!rejectNull)
+                    {
                         continue;
                     }
-                    if (resolved is not PdfDictionary)
-                        throw new InvalidOperationException(
-                            "A catalog /AF entry is not a file-specification dictionary.");
-                    ValidateFileSpecification(document, value, "A catalog /AF entry");
                     associated.Add(importer?.Import(value) ?? value);
                 }
             }
@@ -6340,6 +8100,7 @@ public sealed class PdfIncrementalPageEditor
         IReadOnlyDictionary<PageState, PdfIndirectReference> pageReferences)
     {
         PageState[][] outlineGroups = _clearOutlines ? [] : [.. importedGroups.Where(group =>
+            !group[0].OmitOutline &&
             IsCompleteImport(group, group[0].ImportedTree!) &&
             group[0].ImportedTree!.Catalog.ContainsKey(OutlinesName))];
         if (outlineGroups.Length == 0 && _bookmarks.Count == 0) return;
@@ -6350,48 +8111,64 @@ public sealed class PdfIncrementalPageEditor
         PdfIndirectReference? targetLast = null;
         long targetCount = 0;
         bool targetRootWasDirect = false;
-        if (!_clearOutlines && _tree.Catalog.TryGetValue(
+        if (!_clearOutlines && !_dropTargetOutline && _tree.Catalog.TryGetValue(
                 OutlinesName, out PdfObject? targetOutlineValue))
         {
-            var (Value, FinalReference) = ResolveOutlineWithIdentity(
-                _document, targetOutlineValue, "The destination bookmark root");
-            targetRootReference = FinalReference;
-            targetRootWasDirect = targetRootReference is null;
-            targetRoot = Value as PdfDictionary
-                ?? throw new InvalidOperationException(
-                    "The destination bookmark root is not a dictionary.");
-            PdfIndirectReference[] targetTopLevel = ReadTopLevelOutlines(
-                _document, targetRoot, preserveLinkAliases: true);
-            ValidateOutlineGraph(_document, targetRoot, "destination",
-                targetRootReference);
-            if (targetTopLevel.Length > 0)
+            try
             {
-                targetFirst = targetTopLevel[0];
-                targetLast = targetTopLevel[^1];
+                var (Value, FinalReference) = ResolveOutlineWithIdentity(
+                    _document, targetOutlineValue, "The destination bookmark root");
+                targetRootReference = FinalReference;
+                targetRootWasDirect = targetRootReference is null;
+                targetRoot = Value as PdfDictionary
+                    ?? throw new InvalidOperationException(
+                        "The destination bookmark root is not a dictionary.");
+                PdfIndirectReference[] targetTopLevel = ReadTopLevelOutlines(
+                    _document, targetRoot, preserveLinkAliases: true);
+                ValidateOutlineGraph(_document, targetRoot, "destination",
+                    targetRootReference);
+                if (targetTopLevel.Length > 0)
+                {
+                    targetFirst = targetTopLevel[0];
+                    targetLast = targetTopLevel[^1];
+                }
+                targetCount = OutlineCount(_document, targetRoot, targetTopLevel.Length);
             }
-            targetCount = OutlineCount(_document, targetRoot, targetTopLevel.Length);
+            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+            {
+                FailedBookmarksInTarget = true;
+                throw;
+            }
         }
 
         var importedSegments = new List<ImportedOutlineSegment>();
         foreach (PageState[] group in outlineGroups)
         {
             PdfDocument source = group[0].ImportedDocument!;
-            PdfObject sourceRootValue = group[0].ImportedTree!.Catalog[OutlinesName];
-            var (Value, FinalReference) = ResolveOutlineWithIdentity(
-                source, sourceRootValue, "A source bookmark root");
-            PdfDictionary root = Value as PdfDictionary
-                ?? throw new InvalidOperationException(
-                    "A source bookmark root is not a dictionary.");
-            PdfIndirectReference[] topLevel = ReadTopLevelOutlines(source, root);
-            ValidateOutlineGraph(source, root, "source",
-                FinalReference);
-            if (topLevel.Length == 0) continue;
-            PdfObjectGraphImporter importer = importers[group[0]];
-            var mapped = topLevel.ToDictionary(reference => OutlineKey(reference),
-                importer.ReserveReference);
-            importedSegments.Add(new ImportedOutlineSegment(
-                source, root, importer, topLevel, mapped,
-                OutlineCount(source, root, topLevel.Length)));
+            try
+            {
+                PdfObject sourceRootValue = group[0].ImportedTree!.Catalog[OutlinesName];
+                var (Value, FinalReference) = ResolveOutlineWithIdentity(
+                    source, sourceRootValue, "A source bookmark root");
+                PdfDictionary root = Value as PdfDictionary
+                    ?? throw new InvalidOperationException(
+                        "A source bookmark root is not a dictionary.");
+                PdfIndirectReference[] topLevel = ReadTopLevelOutlines(source, root);
+                ValidateOutlineGraph(source, root, "source",
+                    FinalReference);
+                if (topLevel.Length == 0) continue;
+                PdfObjectGraphImporter importer = importers[group[0]];
+                var mapped = topLevel.ToDictionary(reference => OutlineKey(reference),
+                    importer.ReserveReference);
+                importedSegments.Add(new ImportedOutlineSegment(
+                    source, root, importer, topLevel, mapped,
+                    OutlineCount(source, root, topLevel.Length)));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+            {
+                FailedImportSource = source;
+                throw;
+            }
         }
         if (importedSegments.Count == 0 && _bookmarks.Count == 0) return;
 
@@ -6466,7 +8243,15 @@ public sealed class PdfIncrementalPageEditor
                 }
                 return ReplaceMany(dictionary, replacements, removals);
             });
-            segment.Importer.Import(segment.TopLevel[0]);
+            try
+            {
+                segment.Importer.Import(segment.TopLevel[0]);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+            {
+                FailedImportSource = segment.Document;
+                throw;
+            }
         }
 
         if (targetLast is not null)
@@ -6897,12 +8682,9 @@ public sealed class PdfIncrementalPageEditor
         Dictionary<PdfName, PdfObject> catalogReplacements,
         StructureRewriteState? rewriteState)
     {
+        // A page key with no structure tree behind it points at nothing and is dropped as the page is built.
         PageState[][] sourceTaggedGroups = [.. importedGroups.Where(group =>
-        {
-            PdfPageTree sourceTree = group[0].ImportedTree!;
-            return sourceTree.Catalog.ContainsKey(StructTreeRootName)
-                || group.Any(page => page.ImportedEntry!.Dictionary.ContainsKey(StructParentsName));
-        })];
+            group[0].ImportedTree!.Catalog.ContainsKey(StructTreeRootName))];
         PageState[][] taggedGroups = [.. sourceTaggedGroups.Where(group =>
             IsCompleteImport(group, group[0].ImportedTree!)
             || group.Any(page => page.ImportedEntry!.Dictionary.ContainsKey(StructParentsName)))];
@@ -6911,9 +8693,6 @@ public sealed class PdfIncrementalPageEditor
         foreach (PageState[] taggedGroup in taggedGroups)
         {
             PdfPageTree taggedTree = taggedGroup[0].ImportedTree!;
-            if (!taggedTree.Catalog.ContainsKey(StructTreeRootName))
-                throw new InvalidOperationException(
-                    "An imported page has /StructParents but its source catalog has no /StructTreeRoot.");
             if (IsCompleteImport(taggedGroup, taggedTree)) continue;
             var retained = taggedGroup.Select(page =>
                 (page.ImportedEntry!.Reference.ObjectNumber,
@@ -8082,10 +9861,16 @@ public sealed class PdfIncrementalPageEditor
         }
         else
             update.SetDocumentInformation(null);
+        // The name trees are not copied here. The name-tree merges below rebuild every category from
+        // the source, and they read the current /Names back as destination objects, which imported
+        // references are not. The /AF index is rebuilt entry by entry with the embedded files.
         foreach (var entry in tree.Catalog.Where(entry =>
                      !entry.Key.Equals(TypeName)
                      && !entry.Key.Equals(PagesName)
-                     && !entry.Key.Equals(PermissionsName)))
+                     && !entry.Key.Equals(AcroFormName)
+                     && !entry.Key.Equals(NamesName)
+                     && !entry.Key.Equals(PermissionsName)
+                     && !entry.Key.Equals(AssociatedFilesName)))
             catalogReplacements[entry.Key] = importer.Import(
                 ValidateCatalogProperty(entry.Key, entry.Value));
 
@@ -8508,7 +10293,8 @@ public sealed class PdfIncrementalPageEditor
     private void ValidateExistingStructureTreePageSet()
     {
         if (!_tree.Catalog.ContainsKey(StructTreeRootName)) return;
-        if (_pages.Any(page => page.ContentUpdate is not (PageContentUpdate.None or PageContentUpdate.ArtifactAppend)
+        if (!_contentKeepsStructure
+            && _pages.Any(page => page.ContentUpdate is not (PageContentUpdate.None or PageContentUpdate.ArtifactAppend)
                 || page.TypedOverlays.Any(overlay => !overlay.Artifact && overlay.Description is null)))
             throw new NotSupportedException(
                 "Content cannot be appended to or replace content in an existing tagged PDF without matching structure updates.");
@@ -8739,6 +10525,12 @@ public sealed class PdfIncrementalPageEditor
             retainedParentEntries, retainedStructureObjects);
     }
 
+    // An /OCProperties with no /OCGs declares no layers, so there is nothing to carry over or merge.
+    private static bool DeclaresOptionalContentGroups(PdfDocument document, PdfDictionary catalog) =>
+        catalog.TryGetValue(OptionalContentPropertiesName, out PdfObject? properties)
+        && ResolveDictionary(document, properties, "The catalog /OCProperties value")
+            .ContainsKey(Name("OCGs"));
+
     private void AddImportedOptionalContent(
         PdfIncrementalUpdateBuilder update,
         IReadOnlyList<PageState[]> importedGroups,
@@ -8746,7 +10538,7 @@ public sealed class PdfIncrementalPageEditor
         Dictionary<PdfName, PdfObject> catalogReplacements)
     {
         PageState[][] sourceLayeredGroups = [.. importedGroups.Where(group =>
-            group[0].ImportedTree!.Catalog.ContainsKey(OptionalContentPropertiesName))];
+            DeclaresOptionalContentGroups(group[0].ImportedDocument!, group[0].ImportedTree!.Catalog))];
         var layeredGroupList = new List<PageState[]>();
         var selectedGroups = new Dictionary<PageState[],
             IReadOnlySet<(int ObjectNumber, int Generation)>>();
@@ -8772,8 +10564,9 @@ public sealed class PdfIncrementalPageEditor
         PageState[][] layeredGroups = [.. layeredGroupList];
         if (layeredGroups.Length == 0) return;
 
-        bool targetHasProperties = _tree.Catalog.TryGetValue(
-            OptionalContentPropertiesName, out PdfObject? targetPropertiesValue);
+        bool targetHasProperties = DeclaresOptionalContentGroups(_document, _tree.Catalog);
+        PdfObject? targetPropertiesValue = targetHasProperties
+            ? _tree.Catalog[OptionalContentPropertiesName] : null;
         if (!targetHasProperties && layeredGroups.Length == 1
             && !selectedGroups.ContainsKey(layeredGroups[0]))
         {
@@ -9404,8 +11197,7 @@ public sealed class PdfIncrementalPageEditor
                     throw new InvalidOperationException("A page-label /St value must be positive.");
                 start = integer.Value;
             }
-            if (style is null && prefix is null)
-                throw new InvalidOperationException("A page-label range has neither a style nor a prefix.");
+            // ISO 32000-1 12.4.2: a range with neither /S nor /P has empty labels, and is rewritten as << >>.
             return new PageLabelRange(range.Key, style, prefix, start);
         }).ToArray();
 
@@ -9491,13 +11283,16 @@ public sealed class PdfIncrementalPageEditor
             throw new InvalidOperationException($"{description} is not a valid PDF date string.");
     }
 
+    // checksMimeType is false for an entry that is only being kept, such as the existing catalog /AF
+    // entries, since a file with an odd /Subtype is still carried through an edit to another field.
     private static void ValidateFileSpecification(
-        PdfDocument document, PdfObject value, string description)
+        PdfDocument document, PdfObject value, string description, bool checksMimeType = true)
     {
         PdfDictionary dictionary = ResolveDictionary(document, value, description);
+        // Producers write /FileSpec as often as /Filespec, and no reader tells them apart.
         if (dictionary.TryGetValue(TypeName, out PdfObject? type)
             && (Resolve(type) is not PdfName typeName
-                || typeName.ValueAsLatin1() != "Filespec"))
+                || !typeName.ValueAsLatin1().Equals("Filespec", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException(
                 $"{description} has an invalid /Type value.");
         bool hasName = false;
@@ -9562,10 +11357,10 @@ public sealed class PdfIncrementalPageEditor
                         $"{streamDescription} /Subtype value is not a name.");
                 string mimeType = subtypeName.ValueAsLatin1();
                 int separator = mimeType.IndexOf('/');
-                if (separator <= 0 || separator != mimeType.LastIndexOf('/')
+                if (checksMimeType && (separator <= 0 || separator != mimeType.LastIndexOf('/')
                     || separator == mimeType.Length - 1
                     || !IsMimeToken(mimeType.AsSpan(0, separator))
-                    || !IsMimeToken(mimeType.AsSpan(separator + 1)))
+                    || !IsMimeToken(mimeType.AsSpan(separator + 1))))
                     throw new InvalidOperationException(
                         $"{streamDescription} /Subtype is not a valid MIME type name.");
             }
@@ -10995,7 +12790,7 @@ public sealed class PdfIncrementalPageEditor
                 ? new KeyValuePair<PdfName, PdfObject>(
                     entry.Key, ImportPageContents(entry.Value))
                 : entry.Key.Equals(AnnotsName)
-                ? ImportDictionaryArray(entry.Value, AnnotsName,
+                ? ImportDictionaryArray(state.SourceAnnotations ?? entry.Value, AnnotsName,
                     "An imported page /Annots value",
                     "An imported page /Annots entry is not an annotation dictionary.")
                 : entry.Key.Equals(AssociatedFilesName)
@@ -11407,12 +13202,89 @@ public sealed class PdfIncrementalPageEditor
                     ValidateImportedAnnotationActions(document, annotation, source.Reference,
                         annotationIdentities, annotationNames,
                         "An imported page /Annots entry");
-                retained.Add(importer.Import(annotation));
             }
+            foreach (PdfObject annotation in annotations)
+                if (ResolveCatalogValue(document, annotation,
+                        $"{arrayDescription} entry") is not PdfNull)
+                    retained.Add(importer.Import(annotation));
             return retained.Count == 0 ? null
                 : new KeyValuePair<PdfName, PdfObject>(
                     key, new PdfArray(retained));
         }
+    }
+
+    // Authoring tools copy a popup's /NM along with a pasted stamp. The first holder keeps the
+    // name; later ones get a fresh one before import, so links to them stay intact.
+    // A transform applies whenever the object is populated, so a structure tree or form import
+    // that reaches the annotation first still writes the new name.
+    private static void RenameDuplicateAnnotations(
+        PageState[] group, PdfObjectGraphImporter importer)
+    {
+        const string description = "An imported page /Annots entry";
+        var renamed = new Dictionary<(int ObjectNumber, int Generation), string>();
+        // An object can sit on several pages, so a fresh name must be free across the batch.
+        var taken = new HashSet<string>(StringComparer.Ordinal);
+        var pages = new List<List<(PdfIndirectReference? Reference, string Name)>>();
+        foreach (PageState state in group)
+        {
+            PdfDocument document = state.ImportedDocument!;
+            var entries = new List<(PdfIndirectReference? Reference, string Name)>();
+            try
+            {
+                if (!state.ImportedEntry!.Dictionary.TryGetValue(AnnotsName, out PdfObject? value)
+                    || ResolveCatalogValue(document, value, description) is not PdfArray annotations)
+                    continue;
+                foreach (PdfObject item in annotations)
+                {
+                    var resolved = ResolveCatalogWithIdentity(document, item, description);
+                    if (resolved.Value is PdfDictionary annotation
+                        && annotation.TryGetValue(Name("NM"), out PdfObject? nameValue)
+                        && ResolveCatalogValue(document, nameValue, description) is PdfString name)
+                        entries.Add((resolved.FinalReference, PdfUnicodeEncoding.DecodeTextString(
+                            name.Bytes.Span, $"{description} /NM value")));
+                }
+            }
+            // Import validation reports a malformed page with its specific error.
+            catch (Exception error) when (error is InvalidOperationException
+                or FormatException or ArgumentException)
+            {
+                continue;
+            }
+            taken.UnionWith(entries.Select(entry => entry.Name));
+            pages.Add(entries);
+        }
+        foreach (var entries in pages)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach ((PdfIndirectReference? reference, string name) in entries)
+            {
+                if (reference is not null && renamed.TryGetValue(
+                        (reference.ObjectNumber, reference.Generation), out string? given))
+                {
+                    seen.Add(given);
+                    continue;
+                }
+                if (seen.Add(name)) continue;
+                if (reference is null)
+                    throw new InvalidOperationException(
+                        $"{description} /NM value is not unique on the imported page.");
+                (int, int) identity = (reference.ObjectNumber, reference.Generation);
+                int suffix = 2;
+                string unique;
+                do unique = $"{name}-{suffix++}"; while (!taken.Add(unique));
+                renamed[identity] = unique;
+            }
+        }
+        if (renamed.Count == 0) return;
+        importer.AddDictionaryTransform((reference, dictionary) =>
+            reference is null
+            || !renamed.TryGetValue((reference.ObjectNumber, reference.Generation), out string? unique)
+                ? dictionary
+                : new PdfDictionary(dictionary
+                    .Where(entry => !entry.Key.Equals(Name("NM")))
+                    .Append(new KeyValuePair<PdfName, PdfObject>(Name("NM"), new PdfString(
+                        [0xFE, 0xFF, .. System.Text.Encoding.BigEndianUnicode.GetBytes(unique)],
+                        PdfStringForm.Hexadecimal)))));
     }
 
     // ISO 32000 defaults an invalid BleedBox, TrimBox or ArtBox to the CropBox. A well-formed box with
@@ -11611,18 +13483,22 @@ public sealed class PdfIncrementalPageEditor
             if (categoryName == "ProcSet")
             {
                 if (resolvedCategory is not PdfArray procedureSets
-                    || procedureSets.Any(item => Resolve(item) is not PdfName))
+                    || procedureSets.Any(item => Resolve(item) is not (PdfName or PdfNull)))
                     throw new InvalidOperationException(
                         $"{description} /ProcSet value is not an array of names.");
                 foreach (PdfObject item in procedureSets)
                 {
-                    string procedureSet = ((PdfName)Resolve(item)).ValueAsLatin1();
+                    // Readers ignore this list, so a null in it is no reason to refuse the page.
+                    if (Resolve(item) is not PdfName name) continue;
+                    string procedureSet = name.ValueAsLatin1();
                     if (procedureSet is not ("PDF" or "Text" or "ImageB" or "ImageC" or "ImageI"))
                         throw new InvalidOperationException(
                             $"{description} /ProcSet name /{procedureSet} is not defined.");
                 }
                 continue;
             }
+            if (categoryName is not ("XObject" or "Font" or "ExtGState" or "Shading"
+                or "Pattern" or "ColorSpace" or "Properties")) continue;
             PdfDictionary entries = resolvedCategory as PdfDictionary
                 ?? throw new InvalidOperationException(
                     $"{description} /{categoryName} category is not a dictionary.");
@@ -11694,6 +13570,11 @@ public sealed class PdfIncrementalPageEditor
             throw new InvalidOperationException(
                 $"{description} has no color-space family name.");
         string family = familyName.ValueAsLatin1();
+        if (family is "DeviceGray" or "DeviceRGB" or "DeviceCMYK")
+        {
+            RequireCount(1);
+            return;
+        }
         if (family is "CalGray" or "CalRGB" or "Lab")
         {
             RequireCount(2);
@@ -11764,7 +13645,7 @@ public sealed class PdfIncrementalPageEditor
                     {
                         actualLength = PdfStreamDecoder.Decode(
                             (PdfStream)lookup, document.Resolve,
-                            expectedLength + 1).Length;
+                            PdfStreamDecoder.IndexedLookupDecodeLimit(expectedLength)).Length;
                     }
                     catch (PdfFilterException exception)
                     {
@@ -11773,7 +13654,9 @@ public sealed class PdfIncrementalPageEditor
                             exception);
                     }
                 }
-                if (actualLength != expectedLength)
+                // Only a short lookup leaves indices without a color; the renderer reads the same way and
+                // ignores bytes past the last entry, as PDFium writes one trailing byte (#455).
+                if (actualLength < expectedLength)
                     throw new InvalidOperationException(
                         $"{description} /Indexed lookup length does not match its palette size.");
             }
@@ -11785,7 +13668,7 @@ public sealed class PdfIncrementalPageEditor
                 throw new InvalidOperationException(
                     $"{description} /Pattern color space has an invalid element count.");
             if (colorSpace.Count == 2)
-                ValidateProcessColorSpace(colorSpace[1], "Pattern base");
+                ValidateProcessColorSpace(colorSpace[1], "Pattern base", allowSpecial: true);
             return;
         }
         if (family == "Separation")
@@ -11840,7 +13723,7 @@ public sealed class PdfIncrementalPageEditor
                 throw new InvalidOperationException(
                     $"{description} /{family} color space has an invalid element count.");
         }
-        void ValidateProcessColorSpace(PdfObject item, string context)
+        void ValidateProcessColorSpace(PdfObject item, string context, bool allowSpecial = false)
         {
             ValidatePageColorSpace(document, item,
                 $"{description} /{context}", depth + 1);
@@ -11852,7 +13735,8 @@ public sealed class PdfIncrementalPageEditor
                     && Resolve(array[0]) is PdfName name => name.ValueAsLatin1(),
                 _ => null
             };
-            if (processFamily is "Pattern" or "Indexed" or "Separation" or "DeviceN")
+            if (processFamily == "Pattern"
+                || !allowSpecial && processFamily is "Indexed" or "Separation" or "DeviceN")
                 throw new InvalidOperationException(
                     $"{description} /{context} is not a device or CIE-based color space.");
         }
@@ -11912,11 +13796,11 @@ public sealed class PdfIncrementalPageEditor
                 return array;
             }
         }
+        // These entries only describe colorants, and they can name more than this space uses: a process
+        // space lists all its components, a dictionary may be shared, and hints take a /Default key. So
+        // they are held to their shape and never to this space's own colorant names.
         void ValidateDeviceNAttributes(PdfDictionary attributes, PdfArray colorantNames)
         {
-            var definedColorants = colorantNames
-                .Select(item => ((PdfName)Resolve(item)).ValueAsLatin1())
-                .ToHashSet(StringComparer.Ordinal);
             if (attributes.TryGetValue(Name("Subtype"), out PdfObject? subtype))
             {
                 string subtypeName = (Resolve(subtype) as PdfName)?.ValueAsLatin1()
@@ -11937,9 +13821,6 @@ public sealed class PdfIncrementalPageEditor
                         $"{description} /DeviceN attributes /Colorants is not a dictionary.");
                 foreach (var entry in colorants)
                 {
-                    if (!definedColorants.Contains(entry.Key.ValueAsLatin1()))
-                        throw new InvalidOperationException(
-                            $"{description} /DeviceN attributes /Colorants contains an unregistered colorant.");
                     PdfObject colorant = Resolve(entry.Value);
                     if (colorant is not PdfArray separation || separation.Count == 0
                         || Resolve(separation[0]) is not PdfName family
@@ -11969,11 +13850,9 @@ public sealed class PdfIncrementalPageEditor
                 string[] processComponents = [.. components.Select(item =>
                     ((PdfName)Resolve(item)).ValueAsLatin1())];
                 if (processComponents.Distinct(StringComparer.Ordinal).Count()
-                        != processComponents.Length
-                    || processComponents.Any(component =>
-                        !definedColorants.Contains(component)))
+                        != processComponents.Length || processComponents.Contains("None"))
                     throw new InvalidOperationException(
-                        $"{description} /DeviceN attributes /Process contains duplicate or unregistered components.");
+                        $"{description} /DeviceN attributes /Process contains duplicate or /None components.");
                 int? componentCount = PageColorComponentCount(document, processColorSpace);
                 if (componentCount.HasValue && components.Count != componentCount.Value)
                     throw new InvalidOperationException(
@@ -11988,8 +13867,7 @@ public sealed class PdfIncrementalPageEditor
                 PdfArray order = Resolve(orderValue) as PdfArray
                     ?? throw new InvalidOperationException(
                         $"{description} /DeviceN attributes /MixingHints /PrintingOrder is not an array.");
-                if (order.Count == 0 || order.Any(item => Resolve(item) is not PdfName name
-                    || !definedColorants.Contains(name.ValueAsLatin1())))
+                if (order.Count == 0 || order.Any(item => Resolve(item) is not PdfName))
                     throw new InvalidOperationException(
                         $"{description} /DeviceN attributes /MixingHints /PrintingOrder contains invalid colorants.");
             }
@@ -11999,8 +13877,7 @@ public sealed class PdfIncrementalPageEditor
                     ?? throw new InvalidOperationException(
                         $"{description} /DeviceN attributes /MixingHints /Solidities is not a dictionary.");
                 foreach (var entry in solidities)
-                    if (!definedColorants.Contains(entry.Key.ValueAsLatin1())
-                        || !TryColorNumber(Resolve(entry.Value), out double solidity)
+                    if (!TryColorNumber(Resolve(entry.Value), out double solidity)
                         || !double.IsFinite(solidity) || solidity is < 0 or > 1)
                         throw new InvalidOperationException(
                             $"{description} /DeviceN attributes /MixingHints /Solidities entry is invalid.");
@@ -12012,9 +13889,6 @@ public sealed class PdfIncrementalPageEditor
                         $"{description} /DeviceN attributes /MixingHints /DotGain is not a dictionary.");
                 foreach (var entry in dotGain)
                 {
-                    if (!definedColorants.Contains(entry.Key.ValueAsLatin1()))
-                        throw new InvalidOperationException(
-                            $"{description} /DeviceN attributes /MixingHints /DotGain contains an unregistered colorant.");
                     ValidatePageFunction(document, entry.Value,
                         $"{description} /DeviceN attributes /MixingHints /DotGain /{entry.Key.ValueAsLatin1()}",
                         depth + 1);
@@ -12153,9 +14027,9 @@ public sealed class PdfIncrementalPageEditor
             foreach (PdfObject bound in bounds)
             {
                 double current = Number(bound);
-                if (current <= previous || current >= upper)
+                if (current < previous || current > upper)
                     throw new InvalidOperationException(
-                        $"{description} /Bounds values are not strictly ordered within /Domain.");
+                        $"{description} /Bounds values are not ordered within /Domain.");
                 previous = current;
             }
         }
@@ -12216,6 +14090,9 @@ public sealed class PdfIncrementalPageEditor
             || Resolve(colorSpace[0]) is not PdfName familyName) return null;
         return familyName.ValueAsLatin1() switch
         {
+            "DeviceGray" when colorSpace.Count == 1 => 1,
+            "DeviceRGB" when colorSpace.Count == 1 => 3,
+            "DeviceCMYK" when colorSpace.Count == 1 => 4,
             "CalGray" or "Indexed" or "Separation" => 1,
             "CalRGB" or "Lab" => 3,
             "ICCBased" when colorSpace.Count > 1
@@ -12441,8 +14318,7 @@ public sealed class PdfIncrementalPageEditor
                     $"{description} OCG /Usage");
             return;
         }
-        if (type != "OCMD")
-            throw new InvalidOperationException($"{description} has an undefined /Type /{type}.");
+        if (type != "OCMD") return;
         if (property.TryGetValue(Name("OCGs"), out PdfObject? groups))
         {
             PdfObject resolvedGroups = Resolve(groups);
@@ -12534,7 +14410,8 @@ public sealed class PdfIncrementalPageEditor
                     ValidateOnOff(criteria, "ExportState", category, required: true);
                     break;
                 case "Print":
-                    RequireName(criteria, "Subtype", category);
+                    if (criteria.ContainsKey(Name("Subtype")))
+                        RequireName(criteria, "Subtype", category);
                     ValidateOnOff(criteria, "PrintState", category, required: true);
                     break;
                 case "View":
@@ -13270,8 +15147,10 @@ public sealed class PdfIncrementalPageEditor
         if (font.TryGetValue(Name("Encoding"), out encoding)
             && Resolve(encoding) is PdfDictionary encodingDictionary)
             ValidateFontEncoding(encodingDictionary);
+        // /ToUnicode only helps text extraction. A reference to a missing object reads as null and
+        // copies as null; any other non-stream value is still refused.
         if (font.TryGetValue(Name("ToUnicode"), out PdfObject? toUnicode)
-            && Resolve(toUnicode) is not PdfStream)
+            && Resolve(toUnicode) is not (PdfStream or PdfNull))
             throw new InvalidOperationException(
                 $"{description} /ToUnicode value is not a stream or resolves to null.");
         if (font.TryGetValue(Name("FontDescriptor"), out PdfObject? descriptorValue))
@@ -13378,8 +15257,9 @@ public sealed class PdfIncrementalPageEditor
                 || first.Value is < 0 or > 255
                 || !hasLast || Resolve(lastValue!) is not PdfInteger last
                 || last.Value < first.Value || last.Value > 255
+                // A /Widths array shorter or longer than the code range is a common producer defect
+                // that readers absorb with /MissingWidth, so only its entries are checked.
                 || !hasWidths || Resolve(widthsValue!) is not PdfArray widths
-                || widths.Count != last.Value - first.Value + 1
                 || widths.Any(item => !TryFontNumber(Resolve(item), out double width)
                     || !double.IsFinite(width)))
                 throw new InvalidOperationException(
@@ -13489,19 +15369,22 @@ public sealed class PdfIncrementalPageEditor
                 || Resolve(flags) is not PdfInteger flagValue || flagValue.Value < 0)
                 throw new InvalidOperationException(
                     $"{descriptorDescription} has no nonnegative /Flags integer.");
-            if (!descriptor.TryGetValue(Name("FontBBox"), out PdfObject? boundingBox)
-                || Resolve(boundingBox) is not PdfArray boundingBoxArray
+            // ISO 32000-1 Table 122 makes these descriptor metrics optional for Type 3.
+            bool hasBoundingBox = descriptor.TryGetValue(Name("FontBBox"), out PdfObject? boundingBox);
+            if ((!hasBoundingBox && subtype != "Type3")
+                || hasBoundingBox && (Resolve(boundingBox!) is not PdfArray boundingBoxArray
                 || boundingBoxArray.Count != 4
                 || boundingBoxArray.Any(item =>
                     !TryFontNumber(Resolve(item), out double coordinate)
-                    || !double.IsFinite(coordinate)))
+                    || !double.IsFinite(coordinate))))
                 throw new InvalidOperationException(
                     $"{descriptorDescription} has no four-number /FontBBox array.");
+            // Symbol, dingbat and barcode fonts omit /CapHeight, which Table 122 requires only for
+            // Latin text, and producers commonly omit /Descent or /StemV. A present value must be finite.
             foreach (string key in new[]
                 { "ItalicAngle", "Ascent", "Descent", "CapHeight", "StemV" })
-                if (!descriptor.TryGetValue(Name(key), out PdfObject? metric)
-                    || !TryFontNumber(Resolve(metric), out double number)
-                    || !double.IsFinite(number))
+                if (descriptor.TryGetValue(Name(key), out PdfObject? metric)
+                    && (!TryFontNumber(Resolve(metric), out double number) || !double.IsFinite(number)))
                     throw new InvalidOperationException(
                         $"{descriptorDescription} has no finite /{key} number.");
             foreach (string key in new[]
@@ -13520,9 +15403,9 @@ public sealed class PdfIncrementalPageEditor
                 throw new InvalidOperationException(
                     $"{descriptorDescription} /Style value is not a dictionary.");
             if (descriptor.TryGetValue(Name("Lang"), out PdfObject? language)
-                && Resolve(language) is not PdfString)
+                && Resolve(language) is not (PdfString or PdfName))
                 throw new InvalidOperationException(
-                    $"{descriptorDescription} /Lang value is not a string.");
+                    $"{descriptorDescription} /Lang value is not a supported language name or string.");
             int embeddedPrograms = 0;
             foreach (string key in new[] { "FontFile", "FontFile2", "FontFile3" })
                 if (descriptor.TryGetValue(Name(key), out PdfObject? fontFile))
@@ -13587,7 +15470,7 @@ public sealed class PdfIncrementalPageEditor
 
     private static void ValidatePageXObject(
         PdfDocument document, PdfStream stream, string description, int depth = 0,
-        HashSet<PdfStream>? validatedXObjects = null)
+        HashSet<PdfStream>? validatedXObjects = null, bool allowImplicitForm = false)
     {
         validatedXObjects ??= new(ReferenceEqualityComparer.Instance);
         if (!validatedXObjects.Add(stream)) return;
@@ -13604,7 +15487,8 @@ public sealed class PdfIncrementalPageEditor
             ? (Resolve(subtypeValue) as PdfName)?.ValueAsLatin1()
                 ?? throw new InvalidOperationException(
                     $"{description} /Subtype value is not a name.")
-            : throw new InvalidOperationException($"{description} has no /Subtype value.");
+            : allowImplicitForm ? "Form"
+                : throw new InvalidOperationException($"{description} has no /Subtype value.");
         if (dictionary.TryGetValue(Name("OPI"), out PdfObject? opiValue))
             ValidateOpiVersionDictionary(document, opiValue,
                 $"{description} /OPI value");
@@ -13738,9 +15622,6 @@ public sealed class PdfIncrementalPageEditor
             }
             if (dictionary.TryGetValue(Name("SMask"), out PdfObject? softMask))
             {
-                if (dictionary.ContainsKey(Name("Mask")))
-                    throw new InvalidOperationException(
-                        $"{description} defines both /Mask and /SMask.");
                 PdfStream maskStream = Resolve(softMask) as PdfStream
                     ?? throw new InvalidOperationException(
                         $"{description} /SMask value is not an image stream.");
@@ -13756,11 +15637,13 @@ public sealed class PdfIncrementalPageEditor
                     && softImageMaskValue.Value)
                     throw new InvalidOperationException(
                         $"{description} /SMask value is an explicit image mask.");
-                foreach (string key in new[] { "Width", "Height" })
-                    if (((PdfInteger)Resolve(maskStream.Dictionary[Name(key)])).Value
-                        != ((PdfInteger)Resolve(dictionary[Name(key)])).Value)
-                        throw new InvalidOperationException(
-                            $"{description} /SMask dimensions do not match the image.");
+                // A soft mask may have its own resolution. Only /Matte ties it to the image's pixels.
+                if (maskStream.Dictionary.ContainsKey(Name("Matte")))
+                    foreach (string key in new[] { "Width", "Height" })
+                        if (((PdfInteger)Resolve(maskStream.Dictionary[Name(key)])).Value
+                            != ((PdfInteger)Resolve(dictionary[Name(key)])).Value)
+                            throw new InvalidOperationException(
+                                $"{description} /SMask with /Matte does not match the image's dimensions.");
                 if (!maskStream.Dictionary.TryGetValue(
                         Name("ColorSpace"), out PdfObject? softColorSpace)
                     || Resolve(softColorSpace) is not PdfName softColorName
@@ -14376,9 +16259,8 @@ public sealed class PdfIncrementalPageEditor
         {
             string decodedName = DecodeAnnotationText(
                 (PdfString)Resolve(annotationName), $"{description} /NM value");
-            if (!pageAnnotationNames.Add(decodedName))
-                throw new InvalidOperationException(
-                    $"{description} /NM value is not unique on the imported page.");
+            // The caller renames later duplicates before anything is imported.
+            pageAnnotationNames.Add(decodedName);
         }
         if (annotation.TryGetValue(Name("Lang"), out PdfObject? language))
             ValidateLanguageTag(document, language,
@@ -14433,13 +16315,13 @@ public sealed class PdfIncrementalPageEditor
                 || popupSubtypeName.ValueAsLatin1() != "Popup")
                 throw new InvalidOperationException(
                     $"{description} /Popup target has no /Subtype /Popup value.");
-            if (annotationReference is null
-                || !popupDictionary.TryGetValue(Name("Parent"), out PdfObject? popupParent)
+            if (popupDictionary.TryGetValue(Name("Parent"), out PdfObject? popupParent)
+                && (annotationReference is null
                 || ResolveCatalogWithIdentity(document, popupParent,
                     $"{description} popup /Parent value").FinalReference
                     is not PdfIndirectReference parentReference
                 || parentReference.ObjectNumber != annotationReference.ObjectNumber
-                || parentReference.Generation != annotationReference.Generation)
+                || parentReference.Generation != annotationReference.Generation))
                 throw new InvalidOperationException(
                     $"{description} /Popup target does not link back through /Parent.");
         }
@@ -14512,14 +16394,16 @@ public sealed class PdfIncrementalPageEditor
             if (annotationSubtype != "Text")
                 throw new InvalidOperationException(
                     $"{description} /State and /StateModel are only defined for text annotations.");
-            if (!hasState || Resolve(annotationStateValue!) is not PdfString stateString
-                || !hasStateModel || Resolve(stateModelValue!) is not PdfString modelString)
+            if (!hasState || Resolve(annotationStateValue!) is not (PdfString or PdfName)
+                || !hasStateModel || Resolve(stateModelValue!) is not (PdfString or PdfName))
                 throw new InvalidOperationException(
-                    $"{description} /State and /StateModel values must both be text strings.");
-            string model = DecodeAnnotationText(modelString,
-                $"{description} /StateModel value");
-            string state = DecodeAnnotationText(stateString,
-                $"{description} /State value");
+                    $"{description} /State and /StateModel values must both be text strings or names.");
+            string model = Resolve(stateModelValue!) is PdfString modelString
+                ? DecodeAnnotationText(modelString, $"{description} /StateModel value")
+                : ((PdfName)Resolve(stateModelValue!)).ValueAsLatin1();
+            string state = Resolve(annotationStateValue!) is PdfString stateString
+                ? DecodeAnnotationText(stateString, $"{description} /State value")
+                : ((PdfName)Resolve(annotationStateValue!)).ValueAsLatin1();
             bool validState = model switch
             {
                 "Marked" => state is "Marked" or "Unmarked",
@@ -14753,6 +16637,7 @@ public sealed class PdfIncrementalPageEditor
             appearanceState = Resolve(stateValue) as PdfName
                 ?? throw new InvalidOperationException(
                     $"{description} /AS value is not a name or resolves to null.");
+        bool hasNormalAppearanceStream = false;
         if (annotation.TryGetValue(Name("AP"), out PdfObject? appearances))
         {
             PdfDictionary appearanceDictionary = Resolve(appearances) as PdfDictionary
@@ -14774,6 +16659,7 @@ public sealed class PdfIncrementalPageEditor
                     ValidateAnnotationAppearanceStream(document, stream,
                         $"{description} /AP /{key} appearance", false,
                         annotationSubtype == "PrinterMark");
+                    if (key == "N") hasNormalAppearanceStream = true;
                     continue;
                 }
                 PdfDictionary states = resolvedAppearance as PdfDictionary
@@ -14791,8 +16677,11 @@ public sealed class PdfIncrementalPageEditor
                             $"{description} /AP /{key} /{entry.Key.ValueAsLatin1()} appearance",
                             annotationSubtype == "TrapNet" && key == "N",
                             annotationSubtype == "PrinterMark");
+                // The Off appearance of a check box or radio button is optional, and a viewer draws
+                // nothing for it, so only another missing state is damage.
                 if (key == "N" && appearanceState is not null
-                    && !states.ContainsKey(appearanceState))
+                    && !states.ContainsKey(appearanceState)
+                    && !(annotationSubtype == "Widget" && appearanceState.ValueAsLatin1() == "Off"))
                     throw new InvalidOperationException(
                         $"{description} /AS state has no matching normal appearance.");
             }
@@ -14828,7 +16717,8 @@ public sealed class PdfIncrementalPageEditor
                 $"{description} text annotation /Name value is not a name.");
         if (annotationSubtype is "Highlight" or "Underline" or "Squiggly" or "StrikeOut")
         {
-            if (!annotation.ContainsKey(Name("QuadPoints")))
+            // Preserve saved appearances from producers that omit regeneration geometry.
+            if (!annotation.ContainsKey(Name("QuadPoints")) && !hasNormalAppearanceStream)
                 throw new InvalidOperationException(
                     $"{description} {annotationSubtype} annotation has no /QuadPoints array.");
         }
@@ -14870,7 +16760,10 @@ public sealed class PdfIncrementalPageEditor
                 string freeTextIntentName = (Resolve(freeTextIntent) as PdfName)?.ValueAsLatin1()
                     ?? throw new InvalidOperationException(
                         $"{description} free-text /IT value is not a name.");
-                if (freeTextIntentName is not ("FreeText" or "FreeTextCallout" or "FreeTextTypeWriter"))
+                // The standard spells the typewriter intent with a capital W, and files in the wild lowercase it.
+                if (freeTextIntentName is not ("FreeText" or "FreeTextCallout")
+                    && !string.Equals(freeTextIntentName, "FreeTextTypeWriter",
+                        StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException(
                         $"{description} free-text /IT /{freeTextIntentName} is not defined.");
                 if (freeTextIntentName == "FreeTextCallout" && !annotation.ContainsKey(Name("CL")))
@@ -14893,7 +16786,7 @@ public sealed class PdfIncrementalPageEditor
                 throw new InvalidOperationException(
                     $"{description} {annotationSubtype} annotation has no /Vertices array.");
             PdfArray points = RequireNumericArray(vertices, "Vertices");
-            int minimum = annotationSubtype == "Polygon" ? 6 : 4;
+            int minimum = annotationSubtype == "Polygon" && !hasNormalAppearanceStream ? 6 : 4;
             if (points.Count < minimum || points.Count % 2 != 0)
                 throw new InvalidOperationException(
                     $"{description} {annotationSubtype} /Vertices array has invalid point geometry.");
@@ -14967,10 +16860,10 @@ public sealed class PdfIncrementalPageEditor
                         $"{description} /InkList entry has invalid point geometry.");
             }
         }
-        if (annotationSubtype == "Popup")
+        if (annotationSubtype == "Popup"
+            && annotation.TryGetValue(Name("Parent"), out PdfObject? annotationPopupParent))
         {
-            if (!annotation.TryGetValue(Name("Parent"), out PdfObject? popupParent)
-                || ResolveCatalogWithIdentity(document, popupParent,
+            if (ResolveCatalogWithIdentity(document, annotationPopupParent,
                     $"{description} popup /Parent value") is not
                     { FinalReference: PdfIndirectReference popupParentReference,
                       Value: PdfDictionary parentDictionary })
@@ -14995,11 +16888,12 @@ public sealed class PdfIncrementalPageEditor
                 || parentPopupReference.Generation != annotationReference.Generation))
                 throw new InvalidOperationException(
                     $"{description} popup /Parent does not link back through /Popup.");
-            if (annotation.TryGetValue(Name("Open"), out PdfObject? popupOpen)
-                && Resolve(popupOpen) is not PdfBoolean)
-                throw new InvalidOperationException(
-                    $"{description} popup /Open value is not boolean.");
         }
+        if (annotationSubtype == "Popup"
+            && annotation.TryGetValue(Name("Open"), out PdfObject? popupOpen)
+            && Resolve(popupOpen) is not PdfBoolean)
+            throw new InvalidOperationException(
+                $"{description} popup /Open value is not boolean.");
         if (annotationSubtype is "Stamp" or "FileAttachment"
             && annotation.TryGetValue(Name("Name"), out PdfObject? iconName)
             && Resolve(iconName) is not PdfName)
@@ -16426,11 +18320,17 @@ public sealed class PdfIncrementalPageEditor
         PdfDictionary dictionary = stream.Dictionary;
         PdfObject Resolve(PdfObject item) => ResolveCatalogValue(
             document, item, description);
-        if (!dictionary.TryGetValue(Name("Subtype"), out PdfObject? subtype)
-            || Resolve(subtype) is not PdfName subtypeName
-            || subtypeName.ValueAsLatin1() != "Image")
+        // ISO 32000-1 12.3.3 describes a thumbnail as image samples and does not require /Subtype,
+        // so only a /Subtype that names something other than an image is refused.
+        if (dictionary.TryGetValue(Name("Subtype"), out PdfObject? subtype)
+            && (Resolve(subtype) is not PdfName subtypeName
+                || subtypeName.ValueAsLatin1() != "Image"))
             throw new InvalidOperationException(
                 $"{description} has no valid /Subtype /Image value.");
+        // An untyped thumbnail is checked as the image it is; the copy keeps the source bytes unchanged.
+        if (subtype is null)
+            stream = new PdfStream(new PdfDictionary(dictionary.Append(
+                new KeyValuePair<PdfName, PdfObject>(Name("Subtype"), Name("Image")))), stream.EncodedData.Span);
         ValidatePageXObject(document, stream, description);
     }
 
@@ -16732,12 +18632,12 @@ public sealed class PdfIncrementalPageEditor
     {
         PdfObject Resolve(PdfObject item) => ResolveCatalogValue(
             document, item, description);
-        if (!stream.Dictionary.TryGetValue(Name("Subtype"), out PdfObject? subtype)
-            || Resolve(subtype) is not PdfName subtypeName
-            || subtypeName.ValueAsLatin1() != "Form")
+        if (stream.Dictionary.TryGetValue(Name("Subtype"), out PdfObject? subtype)
+            && (Resolve(subtype) is not PdfName subtypeName
+            || subtypeName.ValueAsLatin1() != "Form"))
             throw new InvalidOperationException(
                 $"{description} has no valid /Subtype /Form value.");
-        ValidatePageXObject(document, stream, description);
+        ValidatePageXObject(document, stream, description, allowImplicitForm: true);
         if (printerMark)
         {
             if (stream.Dictionary.TryGetValue(Name("MarkStyle"), out PdfObject? markStyle)
@@ -16839,14 +18739,19 @@ public sealed class PdfIncrementalPageEditor
         }
         AddCatalogPresentationChanges(replacements);
         AddMetadata(update, replacements);
+        if (_documentLanguage is not null)
+            replacements[LanguageName] = TextString(_documentLanguage);
         AddOutputIntent(update, replacements);
         AddPendingAttachments(update, replacements);
         if (_replacementAcroForm is not null)
             replacements[AcroFormName] = _replacementAcroForm;
+        if (_removeXfa && _authoredForms.Count == 0) RemoveXfa(replacements);
         AddPendingLegacyDestinationReplacements(replacements);
-        PreserveIndirectCatalogDictionary(
-            update, NamesName, replacements,
-            "The destination catalog /Names value");
+        bool removeNames = RemoveDocumentJavaScript(replacements);
+        if (!removeNames)
+            PreserveIndirectCatalogDictionary(
+                update, NamesName, replacements,
+                "The destination catalog /Names value");
         if (_minimumFeatureVersion.HasValue)
         {
             PdfVersion effective = EffectiveVersion(_document, _tree.Catalog);
@@ -16859,7 +18764,9 @@ public sealed class PdfIncrementalPageEditor
             }
         }
         var removals = new List<PdfName>();
-        if (_metadata is not null && _metadata.Language is null)
+        if (removeNames) removals.Add(NamesName);
+        if (_metadata is not null && _metadata.Language is null
+            && _documentLanguage is null && !PreservesInfoKey("Lang"))
             removals.Add(LanguageName);
         if (_clearOpenAction) removals.Add(OpenActionName);
         if (_clearPageLayout) removals.Add(PageLayoutName);
@@ -16869,11 +18776,12 @@ public sealed class PdfIncrementalPageEditor
         if (_clearMetadata)
         {
             removals.Add(MetadataName);
-            removals.Add(LanguageName);
+            if (_documentLanguage is null) removals.Add(LanguageName);
         }
         if (_removeCatalogAssociatedFiles)
             removals.Add(AssociatedFilesName);
-        if (_clearOutlines && _bookmarks.Count == 0)
+        if ((_clearOutlines && _bookmarks.Count == 0)
+            || (_dropTargetOutline && !replacements.ContainsKey(OutlinesName)))
             removals.Add(OutlinesName);
         if (_clearPageLabels && _pageLabels.Count == 0)
             removals.Add(PageLabelsName);
@@ -16885,6 +18793,97 @@ public sealed class PdfIncrementalPageEditor
         if (replacements.Count == 0 && removals.Count == 0) return;
         update.ReplaceObject(_tree.CatalogReference.ObjectNumber,
             ReplaceMany(_tree.Catalog, replacements, removals));
+    }
+
+    private PdfDictionary PrunePageResources(
+        PageState page, IReadOnlyList<PdfContentInstruction> instructions)
+    {
+        if (page.Entry is null)
+            throw new NotSupportedException(
+                "Resource pruning currently requires an existing page from the edited document.");
+        PdfContentInstruction? unsupported = instructions.FirstOrDefault(instruction =>
+            !StandardContentOperators.Contains(instruction.Operator));
+        if (unsupported is not null)
+            throw new NotSupportedException(
+                $"Resource pruning cannot prove that operator '{unsupported.Operator}' has no resource references.");
+
+        var usedFonts = new HashSet<PdfName>();
+        var usedXObjects = new HashSet<PdfName>();
+        var usedColorSpaces = new HashSet<PdfName>();
+        var usedGraphicsStates = new HashSet<PdfName>();
+        var usedShadings = new HashSet<PdfName>();
+        var usedPatterns = new HashSet<PdfName>();
+        var usedProperties = new HashSet<PdfName>();
+        foreach (PdfContentInstruction instruction in instructions)
+        {
+            if (instruction.Operator == "Tf" && instruction.Operands.Count > 0 && instruction.Operands[0] is PdfName font)
+                usedFonts.Add(font);
+            else if (instruction.Operator == "Do" && instruction.Operands.Count > 0 && instruction.Operands[0] is PdfName xObject)
+                usedXObjects.Add(xObject);
+            else if (instruction.Operator is "CS" or "cs"
+                     && instruction.Operands.Count > 0 && instruction.Operands[0] is PdfName colorSpace)
+                usedColorSpaces.Add(colorSpace);
+            else if (instruction.Operator == "gs"
+                     && instruction.Operands.Count > 0 && instruction.Operands[0] is PdfName graphicsState)
+                usedGraphicsStates.Add(graphicsState);
+            else if (instruction.Operator == "sh"
+                     && instruction.Operands.Count > 0 && instruction.Operands[0] is PdfName shading)
+                usedShadings.Add(shading);
+            else if (instruction.Operator is "SCN" or "scn"
+                     && instruction.Operands.Count > 0 && instruction.Operands[^1] is PdfName pattern)
+                usedPatterns.Add(pattern);
+            else if (instruction.Operator is "BDC" or "DP"
+                     && instruction.Operands.Count >= 2
+                     && instruction.Operands[1] is PdfName property)
+                usedProperties.Add(property);
+        }
+
+        PdfObject? resourcesValue = page.Entry.InheritedValues.GetValueOrDefault(Name("Resources"));
+        if (resourcesValue is null) return new PdfDictionary([]);
+        PdfDictionary resources = ResolveCatalogValue(
+            _document, resourcesValue, "A page /Resources value") as PdfDictionary
+            ?? throw new InvalidOperationException("A page /Resources value is not a dictionary.");
+        if (PdfOptimizer.HasIndirectResourceConsumers(_document, resources, instructions, page.Entry.Dictionary))
+            return resources;
+        var entries = resources.ToDictionary(item => item.Key, item => item.Value);
+        PruneCategory("Font", usedFonts);
+        PruneCategory("XObject", usedXObjects);
+        PruneCategory("ColorSpace", usedColorSpaces);
+        PruneCategory("ExtGState", usedGraphicsStates);
+        PruneCategory("Shading", usedShadings);
+        PruneCategory("Pattern", usedPatterns);
+        PruneCategory("Properties", usedProperties);
+        return new PdfDictionary(entries);
+
+        void PruneCategory(string category, IReadOnlySet<PdfName> used)
+        {
+            PdfName categoryName = Name(category);
+            if (!entries.TryGetValue(categoryName, out PdfObject? value)) return;
+            PdfDictionary dictionary = ResolveCatalogValue(
+                _document, value, $"A page /Resources /{category} value") as PdfDictionary
+                ?? throw new InvalidOperationException(
+                    $"A page /Resources /{category} value is not a dictionary.");
+            KeyValuePair<PdfName, PdfObject>[] retained =
+                [.. dictionary.Where(item => used.Contains(item.Key))];
+            if (retained.Length == 0) entries.Remove(categoryName);
+            else entries[categoryName] = new PdfDictionary(retained);
+        }
+    }
+
+    private bool RemoveDocumentJavaScript(
+        Dictionary<PdfName, PdfObject> catalogReplacements)
+    {
+        if (!_clearDocumentJavaScript) return false;
+        PdfDictionary names = CurrentNamesDictionary(catalogReplacements);
+        KeyValuePair<PdfName, PdfObject>[] remaining =
+            [.. names.Where(entry => !entry.Key.Equals(JavaScriptName))];
+        if (remaining.Length == 0)
+        {
+            catalogReplacements.Remove(NamesName);
+            return true;
+        }
+        catalogReplacements[NamesName] = new PdfDictionary(remaining);
+        return false;
     }
 
     private void AddCatalogPresentationChanges(
@@ -16925,22 +18924,28 @@ public sealed class PdfIncrementalPageEditor
         Dictionary<PdfName, PdfObject> catalogReplacements)
     {
         if (_metadata is null) return;
-        byte[] xmp;
+        byte[]? xmp = null;
         if (_tree.Catalog.TryGetValue(MetadataName, out PdfObject? metadataValue))
         {
-            ValidateMetadataStream(
-                _document, metadataValue, "The catalog /Metadata value");
-            PdfStream existing = (PdfStream)ResolveCatalogValue(
-                _document, metadataValue, "The catalog /Metadata value");
-            byte[] decoded = PdfStreamDecoder.Decode(
-                existing, reference => _document.Resolve(reference),
-                maximumDecodedBytes: 32 * 1024 * 1024);
-            xmp = UpdateXmp(decoded, _metadata);
+            // A packet that cannot be read is replaced, the way reading and merging already treat it
+            // as declaring nothing, so the one tool that can fix bad metadata is not stopped by it.
+            try
+            {
+                ValidateMetadataStream(
+                    _document, metadataValue, "The catalog /Metadata value");
+                PdfStream existing = (PdfStream)ResolveCatalogValue(
+                    _document, metadataValue, "The catalog /Metadata value");
+                byte[] decoded = PdfStreamDecoder.Decode(
+                    existing, reference => _document.Resolve(reference),
+                    maximumDecodedBytes: 32 * 1024 * 1024);
+                xmp = UpdateXmp(decoded, _metadata, ReadCurrentInformation());
+            }
+            catch (Exception error) when (PdfReaderDamage.Is(error))
+            {
+                xmp = null;
+            }
         }
-        else
-        {
-            xmp = PdfDocumentBuilder.BuildXmp(_metadata);
-        }
+        xmp ??= PdfDocumentBuilder.BuildXmp(_metadata);
 
         PdfIndirectReference metadataReference = update.ReserveObject();
         update.SetObject(metadataReference, new PdfStream(Dictionary(
@@ -16950,10 +18955,55 @@ public sealed class PdfIncrementalPageEditor
         if (_metadata.Language is not null)
             catalogReplacements[LanguageName] = TextString(_metadata.Language);
 
+        PdfDictionary information = PdfDocumentBuilder.BuildInfo(_metadata);
+        PdfObject? existingValue = null;
+        PdfDictionary? existingInformation = null;
+        if (_metadata.PreservedInfoKeys.Count > 0
+            && _document.Trailer.TryGetValue(Name("Info"), out existingValue))
+            existingInformation = (existingValue is PdfIndirectReference existingReference
+                ? ResolveCatalogValue(_document, existingReference, "The trailer /Info value")
+                : existingValue) as PdfDictionary;
+        if (existingInformation is not null)
+        {
+            // Entries kept as they are may hold a value the update builder would refuse in a new
+            // /Info, such as a date that is not a valid PDF date. An /Info object is rewritten in
+            // place, with the trailer left alone, so that check does not apply. A direct /Info moves
+            // into a new object, and the builder is told which entries to take as they are.
+            var entries = information.ToList();
+            foreach (string key in _metadata.PreservedInfoKeys)
+            {
+                PdfName name = Name(key);
+                if (key != "Lang" && existingInformation.TryGetValue(name, out PdfObject? raw)
+                    && !information.ContainsKey(name))
+                    entries.Add(new KeyValuePair<PdfName, PdfObject>(name, raw));
+            }
+            if (existingValue is PdfIndirectReference rewritten)
+            {
+                update.ReplaceObject(rewritten.ObjectNumber, new PdfDictionary(entries));
+                return;
+            }
+            PdfIndirectReference replacement = update.ReserveObject();
+            update.SetObject(replacement, new PdfDictionary(entries));
+            update.SetDocumentInformation(replacement, _metadata.PreservedInfoKeys);
+            return;
+        }
         PdfIndirectReference informationReference = update.ReserveObject();
-        update.SetObject(
-            informationReference, PdfDocumentBuilder.BuildInfo(_metadata));
+        update.SetObject(informationReference, information);
         update.SetDocumentInformation(informationReference);
+    }
+
+    // What the document reads as its descriptive values now, or null when they cannot be read, in which
+    // case a save writes every field.
+    private PdfDocumentInformation? ReadCurrentInformation()
+    {
+        try
+        {
+            return PdfDocumentInformation.Read(_document);
+        }
+        catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)
+        {
+            return null;
+        }
     }
 
     private void AddOutputIntent(
@@ -16974,6 +19024,22 @@ public sealed class PdfIncrementalPageEditor
             new PdfArray([intent]);
     }
 
+    // The /UF or /F name of a file specification, or null when it has neither as a string.
+    private string? ListedFileName(PdfDictionary specification)
+    {
+        PdfObject? fileNameValue = specification.TryGetValue(
+                Name("UF"), out PdfObject? unicodeName)
+            ? unicodeName
+            : specification.TryGetValue(Name("F"), out PdfObject? name)
+                ? name : null;
+        return fileNameValue is not null
+            && ResolveCatalogValue(_document, fileNameValue,
+                "A catalog /AF file name") is PdfString fileNameText
+            ? PdfUnicodeEncoding.DecodeTextString(
+                fileNameText.Bytes.Span, "A catalog /AF file name")
+            : null;
+    }
+
     private void AddPendingAttachments(
         PdfIncrementalUpdateBuilder update,
         Dictionary<PdfName, PdfObject> catalogReplacements)
@@ -16985,33 +19051,67 @@ public sealed class PdfIncrementalPageEditor
             .ToList();
         var files = new List<PdfNameTreeEntry>();
         var removedReferences = new HashSet<(int ObjectNumber, int Generation)>();
+        // Name-tree keys are byte strings, so the set of keys in use compares their bytes. Files are
+        // matched by attachment key, which stays unique when keys repeat (#455), so a tree that already
+        // repeats a key keeps every file. A new file is still refused when its name matches a retained
+        // key apart from case.
+        var originalSpecifications = new Dictionary<string,
+            (PdfDictionary Value, PdfIndirectReference? Reference)>(StringComparer.Ordinal);
+        var originalKeys = new Dictionary<string, PdfString>(StringComparer.Ordinal);
         var fileNames = new HashSet<string>(
+            StringComparer.Ordinal);
+        var retainedFolded = new HashSet<string>(
             StringComparer.OrdinalIgnoreCase);
-        var existingFileNames = new HashSet<string>(
-            StringComparer.OrdinalIgnoreCase);
+        var retainedReferences = new HashSet<(int ObjectNumber, int Generation)>();
+        // Each file's place in the tree, so the sort below keeps files that share a key in their order and
+        // an edited file where it was.
+        var places = new Dictionary<PdfNameTreeEntry, int>(ReferenceEqualityComparer.Instance);
+        var originalPlaces = new Dictionary<string, int>(StringComparer.Ordinal);
         if (currentNames.TryGetValue(
             EmbeddedFilesName, out PdfObject? embeddedFiles))
-            foreach (PdfNameTreeEntry entry in PdfNameTree.Read(
-                _document, embeddedFiles))
+        {
+            IReadOnlyList<PdfAttachmentTreeEntry> tree =
+                PdfAttachmentReader.ReadTree(_document, embeddedFiles);
+            var removedPlaces = new Dictionary<int, string>();
+            foreach (string removed in _removedAttachments)
+                if (PdfAttachmentReader.FindAttachmentKey(tree, removed) is int place and >= 0)
+                    removedPlaces.TryAdd(place, removed);
+            for (int index = 0; index < tree.Count; index++)
             {
-                string name = PdfUnicodeEncoding.DecodeTextString(
-                    entry.Key.Bytes.Span, "An embedded-file name");
-                if (!existingFileNames.Add(name))
-                    throw new InvalidOperationException(
-                        "The embedded-files name tree contains duplicate file names.");
-                if (_removedAttachments.Contains(name))
+                PdfNameTreeEntry entry = tree[index].Entry;
+                string name = tree[index].Key;
+                string keyBytes = Convert.ToBase64String(entry.Key.Bytes.Span);
+                if (removedPlaces.TryGetValue(index, out string? removedKey))
                 {
-                    PdfIndirectReference? reference = ResolveCatalogWithIdentity(
+                    var (specification, reference) = ResolveCatalogWithIdentity(
                         _document, entry.Value,
-                        $"Embedded file '{name}' specification").FinalReference;
+                        $"Embedded file '{name}' specification");
+                    originalSpecifications.Add(removedKey, ((PdfDictionary)specification, reference));
+                    originalKeys.Add(removedKey, entry.Key);
+                    originalPlaces.Add(removedKey, index);
                     if (reference is not null)
                         removedReferences.Add((reference.ObjectNumber,
                             reference.Generation));
                     continue;
                 }
-                fileNames.Add(name);
+                fileNames.Add(keyBytes);
+                retainedFolded.Add(name);
+                if (entry.Value is PdfIndirectReference retained)
+                    retainedReferences.Add((retained.ObjectNumber, retained.Generation));
                 files.Add(entry);
+                places.Add(entry, index);
             }
+        }
+        // Several keys can name one file specification. It stays associated while a key that is kept
+        // still names it.
+        removedReferences.ExceptWith(retainedReferences);
+
+        // The listed names of the removed files, for a catalog /AF entry that is not the same object
+        // as the specification it duplicates. A removed file is matched by identity first.
+        var removedListedNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (removedSpecification, _) in originalSpecifications.Values)
+            if (ListedFileName(removedSpecification) is string removedListed)
+                removedListedNames.Add(removedListed);
 
         var associated = new List<PdfObject>();
         if (catalogReplacements.TryGetValue(
@@ -17031,7 +19131,7 @@ public sealed class PdfIncrementalPageEditor
             foreach (PdfObject value in existing)
             {
                 ValidateFileSpecification(
-                    _document, value, "A catalog /AF entry");
+                    _document, value, "A catalog /AF entry", checksMimeType: false);
                 var (Value, FinalReference) = ResolveCatalogWithIdentity(
                     _document, value, "A catalog /AF entry");
                 PdfIndirectReference? reference = FinalReference;
@@ -17040,48 +19140,93 @@ public sealed class PdfIncrementalPageEditor
                     continue;
                 PdfDictionary specification = (PdfDictionary)
                     Value;
-                PdfObject? fileNameValue = specification.TryGetValue(
-                        Name("UF"), out PdfObject? unicodeName)
-                    ? unicodeName
-                    : specification.TryGetValue(Name("F"), out PdfObject? name)
-                        ? name : null;
-                if (fileNameValue is not null
-                    && ResolveCatalogValue(_document, fileNameValue,
-                        "A catalog /AF file name") is PdfString fileNameText
-                    && _removedAttachments.Contains(
-                        PdfUnicodeEncoding.DecodeTextString(
-                            fileNameText.Bytes.Span,
-                            "A catalog /AF file name")))
+                bool isRetained = value is PdfIndirectReference firstHop
+                        && retainedReferences.Contains((firstHop.ObjectNumber, firstHop.Generation))
+                    || reference is not null
+                        && retainedReferences.Contains((reference.ObjectNumber, reference.Generation));
+                if (!isRetained
+                    && ListedFileName(specification) is string listedName
+                    && removedListedNames.Contains(listedName))
                     continue;
                 associated.Add(value);
             }
         }
 
+        var renamedKeys = new Dictionary<string, string>(StringComparer.Ordinal);
+        var rewrittenInPlace = new HashSet<(int ObjectNumber, int Generation)>();
         foreach (PendingAttachment attachment in _attachments)
         {
-            if (!fileNames.Add(attachment.FileName))
+            string storedKey = PdfAttachmentReader.KeyText(attachment.Key ?? attachment.FileName);
+            // A key that is kept keeps its exact bytes, so an edit never turns a key into one that
+            // decodes alike and collides with another. A kept key that other files already repeat stays
+            // repeated, as it was.
+            bool keepsKey = attachment.OriginalFileName is not null
+                && attachment.Key == attachment.OriginalFileName
+                && originalKeys.ContainsKey(attachment.OriginalFileName);
+            PdfString storedKeyText = keepsKey
+                ? originalKeys[attachment.OriginalFileName!] : TextString(storedKey);
+            if ((!fileNames.Add(Convert.ToBase64String(storedKeyText.Bytes.Span)) && !keepsKey)
+                || (attachment.Key is null && retainedFolded.Contains(storedKey)))
                 throw new ArgumentException(
-                    $"Attachment file name '{attachment.FileName}' already exists.");
+                    $"Attachment file name '{storedKey}' already exists.");
+            string? originalText = attachment.OriginalFileName is null ? null
+                : PdfAttachmentReader.KeyText(attachment.OriginalFileName);
+            if (originalText is not null && storedKey != originalText)
+                renamedKeys[originalText] = storedKey;
             PdfIndirectReference embeddedReference = update.ReserveObject();
             update.SetObject(embeddedReference,
                 PdfAttachmentFactory.EmbeddedFile(
                     attachment.Data, attachment.MimeType,
-                    attachment.ModificationDate));
-            PdfIndirectReference fileReference = update.ReserveObject();
-            update.SetObject(fileReference,
-                PdfAttachmentFactory.FileSpecification(
-                    attachment.FileName, attachment.Description,
-                    attachment.Relationship, embeddedReference));
-            files.Add(new PdfNameTreeEntry(
-                TextString(attachment.FileName), fileReference));
+                    attachment.ModificationDate,
+                    attachment.CreationDate));
+            PdfDictionary specification = PdfAttachmentFactory.FileSpecification(
+                attachment.FileName, attachment.Description,
+                attachment.Relationship, embeddedReference);
+            PdfIndirectReference fileReference;
+            if (attachment.OriginalFileName is not null
+                && originalSpecifications.TryGetValue(attachment.OriginalFileName, out var original))
+            {
+                var entries = original.Value.ToDictionary(entry => entry.Key, entry => entry.Value);
+                entries.Remove(Name("Desc"));
+                foreach (var entry in specification) entries[entry.Key] = entry.Value;
+                specification = new PdfDictionary(entries);
+                // A specification that another key still names is left as it is and the edited file gets
+                // its own, so an edit never changes a file the user did not choose.
+                if (original.Reference is not null
+                    && !retainedReferences.Contains((original.Reference.ObjectNumber, original.Reference.Generation))
+                    && rewrittenInPlace.Add((original.Reference.ObjectNumber, original.Reference.Generation)))
+                {
+                    fileReference = original.Reference;
+                    update.ReplaceObject(fileReference.ObjectNumber, specification);
+                }
+                else
+                {
+                    fileReference = update.ReserveObject();
+                    update.SetObject(fileReference, specification);
+                }
+            }
+            else
+            {
+                fileReference = update.ReserveObject();
+                update.SetObject(fileReference, specification);
+            }
+            var stored = new PdfNameTreeEntry(storedKeyText, fileReference);
+            files.Add(stored);
+            places.Add(stored, attachment.OriginalFileName is not null
+                && originalPlaces.TryGetValue(attachment.OriginalFileName, out int originalPlace)
+                    ? originalPlace : int.MaxValue);
             associated.Add(fileReference);
         }
+        CarryPortfolioInitialDocument(update, catalogReplacements, renamedKeys);
 
         if (files.Count > PdfNameTree.MaximumEntryCount)
             throw new NotSupportedException(
                 "The embedded-files name tree contains too many entries.");
         files.Sort((left, right) =>
-            left.Key.Bytes.Span.SequenceCompareTo(right.Key.Bytes.Span));
+        {
+            int order = left.Key.Bytes.Span.SequenceCompareTo(right.Key.Bytes.Span);
+            return order != 0 ? order : places[left].CompareTo(places[right]);
+        });
         var values = new List<PdfObject>(files.Count * 2);
         foreach (PdfNameTreeEntry file in files)
         {
@@ -17098,6 +19243,30 @@ public sealed class PdfIncrementalPageEditor
             catalogReplacements[AssociatedFilesName] = new PdfArray(associated);
         else
             _removeCatalogAssociatedFiles = true;
+    }
+
+    // A portfolio names its initial document by name-tree key, so a renamed file takes the name along.
+    private void CarryPortfolioInitialDocument(
+        PdfIncrementalUpdateBuilder update,
+        Dictionary<PdfName, PdfObject> catalogReplacements,
+        Dictionary<string, string> renamedKeys)
+    {
+        if (renamedKeys.Count == 0
+            || !_tree.Catalog.TryGetValue(Name("Collection"), out PdfObject? collectionValue)
+            || ResolveCatalogValue(_document, collectionValue, "The catalog /Collection value")
+                is not PdfDictionary collection
+            || !collection.TryGetValue(Name("D"), out PdfObject? initial)
+            || ResolveCatalogValue(_document, initial, "The catalog /Collection /D value")
+                is not PdfString initialName
+            || !renamedKeys.TryGetValue(PdfUnicodeEncoding.DecodeTextString(
+                initialName.Bytes.Span, "The catalog /Collection /D value"), out string? renamed))
+            return;
+        PdfDictionary carried = ReplaceMany(collection,
+            new Dictionary<PdfName, PdfObject> { [Name("D")] = TextString(renamed) });
+        if (collectionValue is PdfIndirectReference reference)
+            update.ReplaceObject(reference.ObjectNumber, carried);
+        else
+            catalogReplacements[Name("Collection")] = carried;
     }
 
     private void AddPendingLegacyDestinationReplacements(
@@ -17127,8 +19296,10 @@ public sealed class PdfIncrementalPageEditor
         catalogReplacements[DestsName] = new PdfDictionary(entries);
     }
 
-    private static byte[] UpdateXmp(
-        byte[] source, PdfDocumentMetadata metadata)
+    // Returns null when the existing packet is not well-formed XML or has no RDF description, so the
+    // caller can author a new one.
+    private static byte[]? UpdateXmp(
+        byte[] source, PdfDocumentMetadata metadata, PdfDocumentInformation? read)
     {
         XDocument document;
         try
@@ -17143,30 +19314,45 @@ public sealed class PdfIncrementalPageEditor
             document = XDocument.Load(
                 reader, LoadOptions.PreserveWhitespace);
         }
-        catch (XmlException error)
+        catch (XmlException)
         {
-            throw new InvalidOperationException(
-                "The existing XMP metadata packet is not well-formed XML.", error);
+            return null;
         }
 
         XNamespace rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
         XNamespace dc = "http://purl.org/dc/elements/1.1/";
         XNamespace pdf = "http://ns.adobe.com/pdf/1.3/";
         XNamespace xmp = "http://ns.adobe.com/xap/1.0/";
-        XElement description = document.Descendants(rdf + "Description").FirstOrDefault()
-            ?? throw new InvalidOperationException(
-                "The existing XMP metadata packet has no RDF description.");
+        XElement? existingDescription = document.Descendants(rdf + "Description").FirstOrDefault();
+        if (existingDescription is null) return null;
+        XElement description = existingDescription;
 
-        SetAlternative(dc + "title", metadata.Title);
-        SetSequence(dc + "creator", metadata.Author);
-        SetAlternative(dc + "description", metadata.Subject);
-        SetBag(dc + "language", metadata.Language);
-        SetSimple(pdf + "Keywords", metadata.Keywords);
-        SetSimple(pdf + "Producer", metadata.Producer);
-        SetSimple(pdf + "Trapped", metadata.Trapped?.ToString());
-        SetSimple(xmp + "CreatorTool", metadata.Creator);
-        SetSimple(xmp + "CreateDate", XmpDate(metadata.CreationDate));
-        SetSimple(xmp + "ModifyDate", XmpDate(metadata.ModificationDate));
+        // An entry kept as it is in /Info is left alone here too.
+        bool Keeps(string key) => metadata.PreservedInfoKeys.Contains(key, StringComparer.Ordinal);
+        // A field is rewritten only when the save changes it from what the document read, so translated
+        // titles, every listed author and the language list survive a save that touched something else.
+        // A field the packet lacks is still filled in.
+        void Apply(string key, XName name, string? value, string? before, Action<XName, string?> set)
+        {
+            if (Keeps(key)) return;
+            bool unchanged = read is not null && (string.IsNullOrEmpty(value)
+                ? string.IsNullOrEmpty(before) : string.Equals(value, before, StringComparison.Ordinal));
+            bool missing = !string.IsNullOrEmpty(value)
+                && !document.Descendants(name).Any() && !document.Descendants().Attributes(name).Any();
+            if (!unchanged || missing) set(name, value);
+        }
+        Apply("Title", dc + "title", metadata.Title, read?.Title, SetAlternative);
+        Apply("Author", dc + "creator", metadata.Author, read?.Author, SetSequence);
+        Apply("Subject", dc + "description", metadata.Subject, read?.Subject, SetAlternative);
+        Apply("Lang", dc + "language", metadata.Language, read?.Language, SetBag);
+        Apply("Keywords", pdf + "Keywords", metadata.Keywords, read?.Keywords, SetSimple);
+        Apply("Producer", pdf + "Producer", metadata.Producer, read?.Producer, SetSimple);
+        Apply("Trapped", pdf + "Trapped", metadata.Trapped?.ToString(), read?.Trapped?.ToString(), SetSimple);
+        Apply("Creator", xmp + "CreatorTool", metadata.Creator, read?.Creator, SetSimple);
+        Apply("CreationDate", xmp + "CreateDate",
+            XmpDate(metadata.CreationDate), XmpDate(read?.CreationDate), SetSimple);
+        Apply("ModDate", xmp + "ModifyDate",
+            XmpDate(metadata.ModificationDate), XmpDate(read?.ModificationDate), SetSimple);
 
         using var output = new MemoryStream();
         using (XmlWriter writer = XmlWriter.Create(output, new XmlWriterSettings
@@ -17180,26 +19366,43 @@ public sealed class PdfIncrementalPageEditor
             document.Save(writer);
         return output.ToArray();
 
+        // XML cannot carry every character a PDF text string can, so each value is cleaned on its way in.
         void SetSimple(XName name, string? value)
         {
+            value = PdfDocumentBuilder.XmlSafe(value);
             Clear(name);
             if (!string.IsNullOrEmpty(value))
                 description.Add(new XElement(name, value));
         }
 
+        // Only the x-default entry changes, so the translations of a title or subject stay.
         void SetAlternative(XName name, string? value)
         {
-            Clear(name);
-            if (string.IsNullOrEmpty(value)) return;
-            description.Add(new XElement(name,
-                new XElement(rdf + "Alt",
-                    new XElement(rdf + "li",
-                        new XAttribute(XNamespace.Xml + "lang", "x-default"),
-                        value))));
+            value = PdfDocumentBuilder.XmlSafe(value);
+            if (string.IsNullOrEmpty(value))
+            {
+                Clear(name);
+                return;
+            }
+            XElement? alternatives = document.Descendants(name).FirstOrDefault()?.Element(rdf + "Alt");
+            if (alternatives is null)
+            {
+                Clear(name);
+                description.Add(new XElement(name, new XElement(rdf + "Alt", DefaultEntry(value))));
+                return;
+            }
+            XElement? existing = alternatives.Elements(rdf + "li").FirstOrDefault(item =>
+                (string?)item.Attribute(XNamespace.Xml + "lang") == "x-default");
+            if (existing is not null) existing.Value = value;
+            else alternatives.AddFirst(DefaultEntry(value));
         }
+
+        XElement DefaultEntry(string value) => new(rdf + "li",
+            new XAttribute(XNamespace.Xml + "lang", "x-default"), value);
 
         void SetSequence(XName name, string? value)
         {
+            value = PdfDocumentBuilder.XmlSafe(value);
             Clear(name);
             if (string.IsNullOrEmpty(value)) return;
             description.Add(new XElement(name,
@@ -17209,6 +19412,7 @@ public sealed class PdfIncrementalPageEditor
 
         void SetBag(XName name, string? value)
         {
+            value = PdfDocumentBuilder.XmlSafe(value);
             Clear(name);
             if (string.IsNullOrEmpty(value)) return;
             description.Add(new XElement(name,
@@ -17470,12 +19674,8 @@ public sealed class PdfIncrementalPageEditor
     }
 
     private static void ValidateImportablePage(
-        PdfDocument source, PdfPageTreeEntry page,
-        bool allowFormWidgets, bool allowTaggedPage)
+        PdfDocument source, PdfPageTreeEntry page, bool allowFormWidgets)
     {
-        if (!allowTaggedPage && page.Dictionary.ContainsKey(StructParentsName))
-            throw new NotSupportedException(
-                "Tagged pages must be imported as a complete document into an empty destination.");
         if (!page.Dictionary.TryGetValue(AnnotsName, out PdfObject? annotationsValue)) return;
         PdfObject annotations = ResolveCatalogValue(
             source, annotationsValue, "An imported page /Annots value");
@@ -17567,7 +19767,7 @@ public sealed class PdfIncrementalPageEditor
         {
             byte[] decoded = PdfStreamDecoder.Decode(
                 stream, source.Resolve, maximumContentBytes);
-            var tokenizer = new PdfTokenizer(decoded);
+            var tokenizer = new PdfTokenizer(decoded) { ContentNumbers = true };
             while (true)
             {
                 PdfToken token = tokenizer.Read();
@@ -17601,7 +19801,7 @@ public sealed class PdfIncrementalPageEditor
                         if (after < content.Length
                             && !IsContentWhitespace(content[after])
                             && !IsContentDelimiter(content[after])) continue;
-                        return new PdfTokenizer(content, after);
+                        return new PdfTokenizer(content, after) { ContentNumbers = true };
                     }
                     throw new InvalidOperationException("An inline image has no EI operator.");
                 }
@@ -17691,6 +19891,8 @@ public sealed class PdfIncrementalPageEditor
         long PageIndex, PdfName? Style, PdfString? Prefix, long StartNumber);
     private sealed record PendingWidgetRectangle(
         double Left, double Bottom, double Right, double Top);
+    private sealed record PendingCommonFieldFlags(
+        bool ReadOnly, bool Required, bool NoExport);
     private sealed record PageLabelSpec(PdfName? Style, PdfString? Prefix, long Number);
     private sealed record DestinationReferences(
         IReadOnlySet<string> StringNames, IReadOnlySet<PdfName> LegacyNames);
@@ -17716,6 +19918,14 @@ public sealed class PdfIncrementalPageEditor
         IReadOnlyDictionary<(int ObjectNumber, int Generation), PdfDictionary> RewrittenObjects,
         IReadOnlySet<(int ObjectNumber, int Generation)> RetainedFields);
 
+    /// <summary>A form field that has a name of its own, with the part of it that starts the whole name.</summary>
+    private sealed record NamedField(
+        string Path, string Root, bool IsRoot, bool Terminal, PdfIndirectReference? Reference);
+
+    /// <summary>What an imported form keeps, and the new names of its fields and fonts.</summary>
+    private sealed record ImportedForm(FormPruningPlan? Pruning, IReadOnlyDictionary<string, string> Renamed,
+        Dictionary<PdfName, PdfName> ResourceNames);
+
     private sealed class PageState
     {
         internal PageState(PdfPageTreeEntry entry) => Entry = entry;
@@ -17739,6 +19949,10 @@ public sealed class PdfIncrementalPageEditor
         internal PdfPageTree? ImportedTree { get; }
         internal PdfPageTreeEntry? ImportedEntry { get; }
         internal bool ImportedWholeDocument { get; }
+        internal bool OmitOutline { get; init; }
+        // A second half of this document's own page, whose fields are the document's fields and not copies.
+        internal bool SharesForm { get; set; }
+        internal PdfArray? SourceAnnotations { get; set; }
         internal int ImportBatchId { get; }
         internal int? Rotation { get; set; }
         internal bool RemoveRotation { get; set; }
@@ -17758,6 +19972,7 @@ public sealed class PdfIncrementalPageEditor
         internal byte[]? Content { get; set; }
         internal PageContentUpdate ContentUpdate { get; set; }
         internal bool IsolateExistingContent { get; set; }
+        internal PdfDictionary? ReplacementResources { get; set; }
         internal List<TypedOverlay> TypedOverlays { get; } = [];
         internal bool ReplaceAnnotations { get; set; }
         internal PdfArray? Annotations { get; set; }
@@ -17774,7 +19989,10 @@ public sealed class PdfIncrementalPageEditor
         string FileName, byte[] Data, string MimeType,
         string? Description,
         PdfAssociatedFileRelationship Relationship,
-        DateTimeOffset? ModificationDate);
+        DateTimeOffset? ModificationDate,
+        DateTimeOffset? CreationDate,
+        string? OriginalFileName = null,
+        string? Key = null);
     private sealed record PendingBookmark(
         string Title, PageState? Page, string? NamedDestination,
         int Level, PdfBookmarkOptions Options)
@@ -17788,7 +20006,31 @@ public sealed class PdfIncrementalPageEditor
         string? Information);
     private sealed record PendingTextFieldValue(
         string Value, TrueTypeFont? EmbeddedFont, double? FontSize,
-        bool HasBackgroundColor, PdfRgbColor? BackgroundColor);
+        bool HasBackgroundColor, PdfRgbColor? BackgroundColor,
+        PdfFormFieldAppearanceStyle? AppearanceStyle)
+    {
+        /// <summary>A change of look only: each field regenerates around the value it holds.</summary>
+        public bool KeepsItsValue { get; init; }
+        public Func<string, TrueTypeFont?>? FontForValue { get; init; }
+        /// <summary>A text color for the appearance and the field's /DA, or null to keep the field's own.</summary>
+        public PdfRgbColor? TextColor { get; init; }
+        /// <summary>Underline for the value, or null to keep what the field's /DS says.</summary>
+        public bool? Underline { get; init; }
+        /// <summary>Strikethrough for the value, or null to keep what the field's /DS says.</summary>
+        public bool? StrikeThrough { get; init; }
+        /// <summary>A new border for every widget of the name, or null to keep each widget's own.</summary>
+        public PendingTextFieldBorder? Border { get; init; }
+    }
+    private sealed record PendingTextFieldBorder(
+        PdfRgbColor? Color, double Width, PdfFormFieldBorderStyle Style, IReadOnlyList<double>? DashPattern);
+    private sealed record PendingTextFieldBehavior(
+        bool Multiline, bool DoNotScroll, PdfTextFieldAlignment Alignment);
+    private sealed record PendingChoiceFieldBehavior(
+        PdfTextFieldAlignment Alignment, bool SortOptions,
+        bool DoNotSpellCheck, bool CommitOnSelectionChange);
+    private sealed record PendingTextFieldAppearance(
+        PdfFormFieldAppearanceStyle AppearanceStyle,
+        TrueTypeFont? EmbeddedFont, double? FontSize);
     private sealed record PendingChoiceFieldValue(
         IReadOnlyList<string> Values, TrueTypeFont? EmbeddedFont,
         bool AllowEmptySingle);
@@ -17802,7 +20044,10 @@ public sealed class PdfIncrementalPageEditor
 
     private enum FieldDefaultKind { Remove, Text, CheckBox, Radio, Choice }
 
-    private sealed record TypedOverlay(PdfDocument Document, bool Artifact, string? Description = null);
+    private sealed record TypedOverlay(
+        PdfDocument Document, int PageIndex, bool Artifact, string? Marker,
+        PdfPageBox SourceBox, PdfContentBounds? SourceBounds,
+        double A, double B, double C, double D, double E, double F, string? Description = null);
     private enum PageContentUpdate { None, Append, ArtifactAppend, Replace }
 
     private static PdfName PageTabOrderName(PdfPageTabOrder tabOrder) => tabOrder switch
@@ -17967,7 +20212,7 @@ public sealed class PdfIncrementalPageEditor
         actionEntries.Add(new(Name("Fields"),
             new PdfArray(fields.Select(TextString))));
         if (flags != 0) actionEntries.Add(new(Name("Flags"), new PdfInteger(flags)));
-        var update = new PdfIncrementalUpdateBuilder(document);
+        var update = new PdfIncrementalUpdateBuilder(document, permissionsCheckedByCaller: true);
         update.ReplaceObject(terminalReference.ObjectNumber,
             new PdfDictionary(terminal.Where(entry => !entry.Key.Equals(Name("A")))
                 .Append(new KeyValuePair<PdfName, PdfObject>(

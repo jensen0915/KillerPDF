@@ -2,6 +2,7 @@ using System.Globalization;
 using KillerPdf.Engine.CrossReference;
 using KillerPdf.Engine.Documents;
 using KillerPdf.Engine.Objects;
+using KillerPdf.Engine.Security;
 using KillerPdf.Engine.Syntax;
 using System.Security.Cryptography;
 using System.IO.Compression;
@@ -51,16 +52,68 @@ public sealed class PdfIncrementalUpdateBuilder
     private bool _documentInformationSpecified;
     private PdfObject? _documentInformation;
     private bool _documentInformationRemovedByFree;
+    private IReadOnlyCollection<string> _documentInformationKeptKeys = [];
 
-    /// <summary>Creates an incremental update builder for an opened document.</summary>
-    public PdfIncrementalUpdateBuilder(PdfDocument document)
+    /// <summary>
+    /// Creates an incremental update builder for an opened document. A document opened with its user
+    /// password must permit document modification, as its author set it, unless the owner password opened it.
+    /// </summary>
+    public PdfIncrementalUpdateBuilder(PdfDocument document) : this(document, permissionsCheckedByCaller: false)
+    {
+    }
+
+    /// <summary>
+    /// For the editors that check their own, finer permission before writing: page assembly, annotations
+    /// and signatures. Every other caller uses the public constructor, which requires modification.
+    /// </summary>
+    internal PdfIncrementalUpdateBuilder(PdfDocument document, bool permissionsCheckedByCaller)
     {
         _document = document ?? throw new ArgumentNullException(nameof(document));
         if (document.IsEncrypted && !document.IsDecrypted)
             throw new InvalidOperationException(
                 "An encrypted PDF must be opened with a password before it can be updated.");
+        if (!permissionsCheckedByCaller
+            && document.PasswordAuthenticationRole == PdfPasswordAuthenticationRole.User
+            && (document.DeclaredPermissions is not PdfDocumentPermissions permissions
+                || !permissions.AllowDocumentModification))
+            throw new InvalidOperationException(
+                "The PDF user password does not permit document modification.");
+        document.PreparePageStructureForWriting();
         _nextObjectNumber = InitialSize(document);
+        // Repairs belong to the document model and must survive an incremental save,
+        // including virtual catalog/page-tree objects that do not exist in the source bytes.
+        foreach (var pair in document.RecoveredPageObjects)
+        {
+            PdfCrossReferenceEntry entry = document.CrossReferences[pair.Key];
+            int generation = entry.Type == PdfCrossReferenceEntryType.InUse ? entry.Field2 : 0;
+            _objects[pair.Key] = new PendingObject(pair.Key, generation, pair.Value);
+        }
     }
+
+    /// <summary>The registered changes at one moment, for an edit that may have to be undone.</summary>
+    internal sealed class Checkpoint(PdfIncrementalUpdateBuilder builder)
+    {
+        private readonly KeyValuePair<int, PendingObject>[] _objects = [.. builder._objects];
+        private readonly KeyValuePair<int, FreedObject>[] _freed = [.. builder._freed];
+        private readonly int[] _reserved = [.. builder._reserved];
+        private readonly int[] _directObjectNumbers = [.. builder._directObjectNumbers];
+        private readonly int _nextObjectNumber = builder._nextObjectNumber;
+
+        internal void Restore()
+        {
+            builder._objects.Clear();
+            foreach ((int number, PendingObject value) in _objects) builder._objects[number] = value;
+            builder._freed.Clear();
+            foreach ((int number, FreedObject value) in _freed) builder._freed[number] = value;
+            builder._reserved.Clear();
+            builder._reserved.UnionWith(_reserved);
+            builder._directObjectNumbers.Clear();
+            builder._directObjectNumbers.UnionWith(_directObjectNumbers);
+            builder._nextObjectNumber = _nextObjectNumber;
+        }
+    }
+
+    internal Checkpoint Mark() => new(this);
 
     /// <summary>Reserves a generation-zero object number for a value supplied later.</summary>
     public PdfIndirectReference ReserveObject()
@@ -100,7 +153,7 @@ public sealed class PdfIncrementalUpdateBuilder
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(objectNumber);
         if (!_document.CrossReferences.TryGetValue(objectNumber, out PdfCrossReferenceEntry entry)
             || entry.Type is not (PdfCrossReferenceEntryType.InUse or PdfCrossReferenceEntryType.Compressed))
-            throw new ArgumentException($"Object {objectNumber} is not currently in use.", nameof(objectNumber));
+            throw NotInUse(objectNumber);
         int generation = entry.Type == PdfCrossReferenceEntryType.InUse ? entry.Field2 : 0;
         if (_documentInformationRemovedByFree
             && IsInheritedActiveTrailerChainReference(InfoName, objectNumber))
@@ -119,7 +172,7 @@ public sealed class PdfIncrementalUpdateBuilder
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(objectNumber);
         if (!_document.CrossReferences.TryGetValue(objectNumber, out PdfCrossReferenceEntry entry)
             || entry.Type is not (PdfCrossReferenceEntryType.InUse or PdfCrossReferenceEntryType.Compressed))
-            throw new ArgumentException($"Object {objectNumber} is not currently in use.", nameof(objectNumber));
+            throw NotInUse(objectNumber);
         if (IsInheritedActiveTrailerChainReference(InfoName, objectNumber)
             && !_documentInformationSpecified)
         {
@@ -140,6 +193,17 @@ public sealed class PdfIncrementalUpdateBuilder
         _documentInformationSpecified = true;
         _documentInformation = value;
         _documentInformationRemovedByFree = false;
+        _documentInformationKeptKeys = [];
+        return this;
+    }
+
+    // keptKeys are entries copied as they were found. They could not be read, so they skip the checks
+    // on strings and dates that a value being written must pass.
+    internal PdfIncrementalUpdateBuilder SetDocumentInformation(
+        PdfObject value, IReadOnlyCollection<string> keptKeys)
+    {
+        SetDocumentInformation(value);
+        _documentInformationKeptKeys = keptKeys;
         return this;
     }
 
@@ -156,8 +220,9 @@ public sealed class PdfIncrementalUpdateBuilder
         // stream is a mixed chain that Acrobat can refuse.
         options ??= new PdfIncrementalUpdateWriteOptions
         {
-            CrossReferenceFormat = _document.CrossReferences.Sections[0].IsStream
-                && EffectiveVersion().CompareTo(new PdfVersion(1, 5)) >= 0
+            CrossReferenceFormat = RequiresCrossReferenceStream
+                || _document.CrossReferences.Sections[0].IsStream
+                    && EffectiveVersion().CompareTo(new PdfVersion(1, 5)) >= 0
                 ? PdfCrossReferenceFormat.Stream : PdfCrossReferenceFormat.Table
         };
         if (!Enum.IsDefined(options.CrossReferenceFormat))
@@ -193,6 +258,9 @@ public sealed class PdfIncrementalUpdateBuilder
             throw new InvalidOperationException(
                 "The document catalog or encryption dictionary cannot be freed.");
         ValidateApplicationTrailerGraphs();
+        if (RequiresCrossReferenceStream && options.CrossReferenceFormat == PdfCrossReferenceFormat.Table)
+            throw new NotSupportedException(
+                "A recovered PDF with compressed or unknown cross-reference entries requires cross-reference stream output.");
 
         using var output = new MemoryStream();
         output.Write(_document.Source.Span);
@@ -214,6 +282,8 @@ public sealed class PdfIncrementalUpdateBuilder
             == PdfCrossReferenceFormat.Stream
                 ? (long)_objects.Count + chunks.Count + _freed.Count + 2
                 : (long)_objects.Count + _freed.Count + 1;
+        if (NeedsCompleteCrossReference)
+            crossReferenceEntryCount += InheritedEntries().Count(entry => entry.ObjectNumber != 0);
         if (crossReferenceEntryCount > PdfCrossReferenceReader.MaximumEntriesPerSection)
             throw new NotSupportedException(
                 "The incremental cross-reference section would contain too many entries.");
@@ -268,11 +338,23 @@ public sealed class PdfIncrementalUpdateBuilder
         else
         {
             output.Write("xref\n"u8);
-            WriteClassicFreeEntries(output);
-            foreach (WrittenObject item in written)
+            if (NeedsCompleteCrossReference)
             {
-                WriteAscii(output, $"{item.ObjectNumber} 1\n");
-                WriteAscii(output, $"{item.Offset:0000000000} {item.Generation:00000} n \n");
+                foreach (PdfCrossReferenceEntry item in CompleteEntries(written, []))
+                {
+                    WriteAscii(output, $"{item.ObjectNumber} 1\n");
+                    WriteAscii(output, $"{item.Field1:0000000000} {item.Field2:00000} "
+                        + (item.Type == PdfCrossReferenceEntryType.Free ? "f \n" : "n \n"));
+                }
+            }
+            else
+            {
+                WriteClassicFreeEntries(output);
+                foreach (WrittenObject item in written)
+                {
+                    WriteAscii(output, $"{item.ObjectNumber} 1\n");
+                    WriteAscii(output, $"{item.Offset:0000000000} {item.Generation:00000} n \n");
+                }
             }
 
             output.Write("trailer\n"u8);
@@ -292,7 +374,12 @@ public sealed class PdfIncrementalUpdateBuilder
         byte[] revisionIdentifier, bool compress)
     {
         int size = checked(objectNumber + 1);
-        int[] numbers = [.. written.Select(item => item.ObjectNumber)
+        PdfCrossReferenceEntry[]? complete = NeedsCompleteCrossReference
+            ? CompleteEntries(written, compressed).Append(new PdfCrossReferenceEntry(
+                objectNumber, PdfCrossReferenceEntryType.InUse, xrefOffset, 0)).OrderBy(entry => entry.ObjectNumber).ToArray()
+            : null;
+        int[] numbers = complete is not null ? [.. complete.Select(entry => entry.ObjectNumber)]
+            : [.. written.Select(item => item.ObjectNumber)
             .Concat(compressed.Select(item => item.ObjectNumber))
             .Concat(_freed.Keys)
             .Append(0)
@@ -304,7 +391,19 @@ public sealed class PdfIncrementalUpdateBuilder
         for (int index = 0; index < numbers.Length; index++)
         {
             int number = numbers[index];
-            if (number == 0)
+            if (complete is not null)
+            {
+                PdfCrossReferenceEntry entry = complete[index];
+                byte type = entry.Type switch
+                {
+                    PdfCrossReferenceEntryType.Free => 0,
+                    PdfCrossReferenceEntryType.InUse => 1,
+                    PdfCrossReferenceEntryType.Compressed => 2,
+                    _ => 3
+                };
+                WriteXrefRow(rows, index, type, checked((int)entry.Field1), entry.Field2);
+            }
+            else if (number == 0)
                 WriteXrefRow(rows, index, 0, nextFree[0], 65_535);
             else if (_freed.TryGetValue(number, out FreedObject? freed))
                 WriteXrefRow(rows, index, 0, nextFree[number], freed.Generation);
@@ -330,6 +429,51 @@ public sealed class PdfIncrementalUpdateBuilder
         entries.Add(new(LengthName, new PdfInteger(encoded.Length)));
         PdfObjectWriter.Write(output, new PdfIndirectObject(
             objectNumber, 0, new PdfStream(new PdfDictionary(entries), encoded), xrefOffset));
+    }
+
+    internal bool RequiresCrossReferenceStream => NeedsCompleteCrossReference
+        && InheritedEntries().Any(entry => entry.Type is
+            PdfCrossReferenceEntryType.Compressed or PdfCrossReferenceEntryType.Null);
+
+    private bool NeedsCompleteCrossReference
+    {
+        get
+        {
+            // Scans use the header as a synthetic startxref; nearby-section recovery can
+            // retain a stale declaration. Neither is a valid predecessor for a new revision.
+            IReadOnlyList<PdfCrossReferenceSection> sections = _document.CrossReferences.Sections;
+            if (_document.CrossReferences.StartXref.Offset == _document.Header.Offset
+                || _document.CrossReferences.StartXref.Offset != sections[0].Offset)
+                return true;
+            for (int index = 0; index < sections.Count; index++)
+                if (sections[index].PreviousOffset != (index + 1 < sections.Count
+                    ? sections[index + 1].Offset : (long?)null))
+                    return true;
+            return false;
+        }
+    }
+
+    private IEnumerable<PdfCrossReferenceEntry> InheritedEntries() =>
+        _document.CrossReferences.Values.Where(entry => !_objects.ContainsKey(entry.ObjectNumber)
+            && !_freed.ContainsKey(entry.ObjectNumber));
+
+    private PdfCrossReferenceEntry[] CompleteEntries(
+        IReadOnlyList<WrittenObject> written, IReadOnlyList<CompressedObject> compressed)
+    {
+        var entries = InheritedEntries().ToDictionary(entry => entry.ObjectNumber);
+        foreach (WrittenObject item in written)
+            entries[item.ObjectNumber] = new(item.ObjectNumber,
+                PdfCrossReferenceEntryType.InUse, item.Offset, item.Generation);
+        foreach (CompressedObject item in compressed)
+            entries[item.ObjectNumber] = new(item.ObjectNumber,
+                PdfCrossReferenceEntryType.Compressed, item.ObjectStreamNumber, item.Index);
+        Dictionary<int, int> nextFree = BuildNextFreeChain();
+        foreach (FreedObject item in _freed.Values)
+            entries[item.ObjectNumber] = new(item.ObjectNumber,
+                PdfCrossReferenceEntryType.Free, nextFree[item.ObjectNumber], item.Generation);
+        if (_freed.Count > 0 || !entries.ContainsKey(0))
+            entries[0] = new(0, PdfCrossReferenceEntryType.Free, nextFree[0], 65_535);
+        return [.. entries.Values.OrderBy(entry => entry.ObjectNumber)];
     }
 
     private void WriteClassicFreeEntries(Stream output)
@@ -473,8 +617,9 @@ public sealed class PdfIncrementalUpdateBuilder
             AddInheritedIfMissing(entries, InfoName);
         AddUpdatedIdentifier(entries, revisionIdentifier);
         entries.Add(new KeyValuePair<PdfName, PdfObject>(SizeName, new PdfInteger(size)));
-        entries.Add(new KeyValuePair<PdfName, PdfObject>(
-            PrevName, new PdfInteger(_document.CrossReferences.StartXref.Offset)));
+        if (!NeedsCompleteCrossReference)
+            entries.Add(new KeyValuePair<PdfName, PdfObject>(
+                PrevName, new PdfInteger(_document.CrossReferences.StartXref.Offset)));
         return new PdfDictionary(entries);
     }
 
@@ -657,7 +802,7 @@ public sealed class PdfIncrementalUpdateBuilder
             if (_documentInformationSpecified)
                 ValidateDocumentInformation(informationDictionary, value =>
                     ResolveCurrentValue(value,
-                        "A document-information value"));
+                        "A document-information value"), _documentInformationKeptKeys);
             ValidateInformationGraph(informationDictionary, 0,
                 []);
         }
@@ -787,12 +932,14 @@ public sealed class PdfIncrementalUpdateBuilder
     }
 
     private static void ValidateDocumentInformation(
-        PdfDictionary information, Func<PdfObject, PdfObject> resolve)
+        PdfDictionary information, Func<PdfObject, PdfObject> resolve,
+        IReadOnlyCollection<string> keptKeys)
     {
         foreach (string key in new[]
             { "Title", "Author", "Subject", "Keywords", "Creator", "Producer",
               "CreationDate", "ModDate" })
-            if (information.TryGetValue(new PdfName(Encoding.ASCII.GetBytes(key)),
+            if (!keptKeys.Contains(key)
+                && information.TryGetValue(new PdfName(Encoding.ASCII.GetBytes(key)),
                     out PdfObject value)
                 && resolve(value) is not PdfString)
                 throw new InvalidOperationException(
@@ -800,13 +947,13 @@ public sealed class PdfIncrementalUpdateBuilder
         foreach (string key in new[] { "CreationDate", "ModDate" })
         {
             PdfName name = new(Encoding.ASCII.GetBytes(key));
-            if (information.TryGetValue(name, out PdfObject value)
+            if (!keptKeys.Contains(key) && information.TryGetValue(name, out PdfObject value)
                 && resolve(value) is PdfString date && !PdfDateStringValidator.IsValid(date))
                 throw new InvalidOperationException(
                     $"Trailer /Info /{key} value is not a valid PDF date string.");
         }
         PdfName trappedName = new("Trapped"u8);
-        if (!information.TryGetValue(trappedName, out PdfObject trapped)) return;
+        if (keptKeys.Contains("Trapped") || !information.TryGetValue(trappedName, out PdfObject trapped)) return;
         string state = (resolve(trapped) as PdfName)?.ValueAsLatin1()
             ?? throw new InvalidOperationException(
                 "Trailer /Info /Trapped value is not a name.");
@@ -814,6 +961,15 @@ public sealed class PdfIncrementalUpdateBuilder
             throw new InvalidOperationException(
                 $"Trailer /Info /Trapped value /{state} is not defined.");
     }
+
+    // A document opened by scanning for objects can resolve one that its cross-reference data does not
+    // list. That is a damaged file, not a caller mistake, so it gets a refusal the user can act on.
+    private Exception NotInUse(int objectNumber) => _document.UsesCompatibilityRecovery
+        ? new InvalidOperationException(
+            "This document had to be repaired when it was opened, and its cross-reference data does not "
+            + "cover every object, so it cannot be edited in place. Resave the document to repair it, "
+            + "then edit the saved copy.")
+        : new ArgumentException($"Object {objectNumber} is not currently in use.", nameof(objectNumber));
 
     private static int InitialSize(PdfDocument document)
     {

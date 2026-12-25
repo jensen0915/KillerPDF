@@ -91,6 +91,11 @@
     <Resource Remove="tools\**" />
   </ItemGroup>
 
+  <!-- Notices for what the engine carries: fonts, color profile, JBIG2 and JPEG 2000 decoders. -->
+  <ItemGroup>
+    <Content Include="engine\THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Costura.Fody" Version="6.2.0">
       <PrivateAssets>all</PrivateAssets>

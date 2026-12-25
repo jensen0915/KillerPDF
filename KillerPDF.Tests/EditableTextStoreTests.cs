@@ -152,7 +152,7 @@ public sealed class EditableTextStoreTests
     }
 
     [Fact]
-    public void EachEmbeddedFontsEncodingCMapHasItsOwnName()
+    public void EachEmbeddedFontIsReadThroughAStandardMapOrItsOwn()
     {
         // Adobe Reader keeps embedded CMaps by name: when the check mark's map and the text's map
         // shared one name, whichever came first served both and the other font's text became boxes.
@@ -161,27 +161,29 @@ public sealed class EditableTextStoreTests
         {
             var document = EngineDocument.Open(File.ReadAllBytes(path));
             var maps = new Dictionary<string, string>();
+            int fonts = 0;
             foreach (int number in document.CrossReferences.Keys)
             {
-                if (document.Resolve(number) is not PdfStream stream) continue;
-                string text;
-                try { text = Encoding.Latin1.GetString(PdfStreamDecoder.Decode(stream, document.Resolve)); }
-                catch { continue; }
-                var name = Regex.Match(text, @"/CMapName /(KillerPDF-Identity\S*) def");
-                if (!name.Success) continue;
-                // Acrobat also needs the stream dictionary to name the map and its character collection.
-                Assert.Equal("CMap", Assert.IsType<PdfName>(stream.Dictionary[new PdfName("Type"u8)]).ValueAsLatin1());
-                Assert.Equal(name.Groups[1].Value,
-                    Assert.IsType<PdfName>(stream.Dictionary[new PdfName("CMapName"u8)]).ValueAsLatin1());
-                var system = Assert.IsType<PdfDictionary>(stream.Dictionary[new PdfName("CIDSystemInfo"u8)]);
-                Assert.Equal("Identity", Encoding.ASCII.GetString(
-                    Assert.IsType<PdfString>(system[new PdfName("Ordering"u8)]).Bytes.Span));
-                string body = text[text.IndexOf("endcodespacerange", StringComparison.Ordinal)..];
-                if (maps.TryGetValue(name.Groups[1].Value, out string? seen)) Assert.Equal(seen, body);
-                else maps[name.Groups[1].Value] = body;
+                if (document.Resolve(number) is not PdfDictionary font
+                    || !font.TryGetValue(new PdfName("Subtype"u8), out PdfObject? kind)
+                    || kind is not PdfName subtype || subtype.ValueAsLatin1() != "Type0") continue;
+                fonts++;
+                PdfObject encoding = font[new PdfName("Encoding"u8)];
+                if (encoding is PdfName standard)
+                {
+                    Assert.Equal("Identity-H", standard.ValueAsLatin1());
+                    continue;
+                }
+                var map = Assert.IsType<PdfStream>(document.Resolve(Assert.IsType<PdfIndirectReference>(encoding)));
+                // Acrobat also needs the stream dictionary to name the map.
+                string name = Assert.IsType<PdfName>(map.Dictionary[new PdfName("CMapName"u8)]).ValueAsLatin1();
+                string text = Encoding.Latin1.GetString(PdfStreamDecoder.Decode(map, document.Resolve));
+                Assert.Contains($"/CMapName /{name} def", text);
+                if (maps.TryGetValue(name, out string? seen)) Assert.Equal(seen, text);
+                else maps[name] = text;
             }
-            // Segoe UI for the Latin text and another face for the check mark: two different maps.
-            Assert.True(maps.Count >= 2, $"expected at least two encoding CMaps, found {maps.Count}");
+            // Segoe UI for the Latin text and another face for the check mark.
+            Assert.True(fonts >= 2, $"expected at least two embedded fonts, found {fonts}");
         }
         finally { File.Delete(path); }
     }

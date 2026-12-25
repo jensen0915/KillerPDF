@@ -31,6 +31,12 @@ public sealed class PdfIncrementalAnnotationEditor
     private static readonly PdfName NamespacesName = new("Namespaces"u8);
     private static readonly PdfName VersionName = new("Version"u8);
     private static readonly PdfName MetadataName = new("Metadata"u8);
+    private static readonly PdfName ViewportsName = new("VP"u8);
+    private static readonly PdfName MediaBoxName = new("MediaBox"u8);
+    // Where KillerPDF keeps a measurement's label position and size: [x y size] in page space.
+    // Line annotations also carry the standard /CO caption offset for other viewers.
+    private const string CaptionKey = "KillerPDFCaption";
+    private const string FeetAndInches = "ft-in";
 
     private readonly PdfDocument _document;
     private readonly PdfPageTree _tree;
@@ -38,6 +44,7 @@ public sealed class PdfIncrementalAnnotationEditor
     private readonly List<PendingAnnotation> _annotations = [];
     private readonly List<PendingRemoval> _removals = [];
     private readonly List<PendingAnnotationUpdate> _updates = [];
+    private readonly Dictionary<int, PendingViewport> _viewports = [];
 
     /// <summary>Initializes a byte-preserving annotation editor for an opened document.</summary>
     public PdfIncrementalAnnotationEditor(PdfDocument document)
@@ -51,7 +58,32 @@ public sealed class PdfIncrementalAnnotationEditor
     public int PageCount => _pages.Count;
 
     /// <summary>Gets whether this editor contains pending annotation changes.</summary>
-    public bool HasChanges => _annotations.Count > 0 || _removals.Count > 0 || _updates.Count > 0;
+    public bool HasChanges => _annotations.Count > 0 || _removals.Count > 0 || _updates.Count > 0
+        || _viewports.Count > 0;
+
+    /// <summary>
+    /// Sets the measurement scale of a page by replacing its /VP viewports with one viewport that
+    /// carries <paramref name="measurement"/>. The viewport covers <paramref name="area"/>, or the
+    /// page's media box when no area is given. A null profile removes the page's viewports.
+    /// </summary>
+    public PdfIncrementalAnnotationEditor SetPageMeasurementScale(
+        int pageIndex, PdfMeasurementProfile? measurement, PdfContentBounds? area = null)
+    {
+        ValidatePage(pageIndex);
+        if (area is { } bounds)
+        {
+            if (measurement is null)
+                throw new ArgumentException(
+                    "Removing a page scale takes no area.", nameof(area));
+            if (!double.IsFinite(bounds.Left) || !double.IsFinite(bounds.Bottom)
+                || !double.IsFinite(bounds.Right) || !double.IsFinite(bounds.Top)
+                || bounds.Right <= bounds.Left || bounds.Top <= bounds.Bottom)
+                throw new ArgumentException(
+                    "A page scale area must be a finite rectangle with positive size.", nameof(area));
+        }
+        _viewports[pageIndex] = new PendingViewport(measurement, area);
+        return this;
+    }
 
     /// <summary>Removes visual styling from every indirect link annotation.</summary>
     public PdfIncrementalAnnotationEditor StripLinkAppearances()
@@ -90,12 +122,13 @@ public sealed class PdfIncrementalAnnotationEditor
         if (string.IsNullOrWhiteSpace(name))
             throw new ArgumentException(
                 "An annotation name is required.", nameof(name));
-        if (_removals.Any(value => string.Equals(
-                value.Name, name, StringComparison.Ordinal)))
+        if (_removals.Any(value => value.PageIndex == pageIndex
+                && string.Equals(value.Name, name, StringComparison.Ordinal)))
             throw new ArgumentException(
                 $"Annotation '{name}' is already scheduled for removal.", nameof(name));
         PendingRemoval removal = FindNamedAnnotation(pageIndex, name);
         EnsureNotPendingUpdate(removal);
+        EnsureRemovalKeepsReplyTargets(removal);
         _removals.Add(removal);
         return this;
     }
@@ -129,6 +162,7 @@ public sealed class PdfIncrementalAnnotationEditor
                 "The annotation is already scheduled for removal.",
                 nameof(annotationIndex));
         EnsureNotPendingUpdate(removal);
+        EnsureRemovalKeepsReplyTargets(removal);
         _removals.Add(removal);
         return this;
     }
@@ -169,6 +203,96 @@ public sealed class PdfIncrementalAnnotationEditor
         return this;
     }
 
+    /// <summary>Changes the standard icon of a file-attachment annotation.</summary>
+    public PdfIncrementalAnnotationEditor SetFileAttachmentIconAt(
+        int pageIndex, int annotationIndex, PdfFileAttachmentIcon icon)
+    {
+        if (!Enum.IsDefined(icon))
+            throw new ArgumentOutOfRangeException(nameof(icon));
+        PendingRemoval target = FindIndexedUpdateTarget(pageIndex, annotationIndex);
+        if (!target.Dictionary.TryGetValue(Name("Subtype"), out PdfObject? subtypeValue)
+            || ResolveValue(subtypeValue,
+                $"Annotation '{target.Name}' subtype") is not PdfName subtype
+            || subtype.ValueAsLatin1() != "FileAttachment")
+            throw new InvalidOperationException(
+                $"Annotation '{target.Name}' is not a file-attachment annotation.");
+        if (_updates.Any(value => SameIdentity(value.Reference, target.Reference)
+                && value.UpdateFileAttachmentIcon))
+            throw new ArgumentException(
+                $"Annotation '{target.Name}' already has a pending icon update.",
+                nameof(annotationIndex));
+        _updates.Add(new PendingAnnotationUpdate(target.PageIndex, target.Name,
+            target.Reference, target.Dictionary, false, null, false, null, false,
+            UpdateFileAttachmentIcon: true, FileAttachmentIcon: icon));
+        return this;
+    }
+
+    /// <summary>Changes the embedded file referenced by a file-attachment annotation.</summary>
+    public PdfIncrementalAnnotationEditor SetFileAttachmentAt(
+        int pageIndex, int annotationIndex, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            throw new ArgumentException("A file name is required.", nameof(fileName));
+        PendingRemoval target = FindIndexedUpdateTarget(pageIndex, annotationIndex);
+        if (!target.Dictionary.TryGetValue(Name("Subtype"), out PdfObject? subtypeValue)
+            || ResolveValue(subtypeValue,
+                $"Annotation '{target.Name}' subtype") is not PdfName subtype
+            || subtype.ValueAsLatin1() != "FileAttachment")
+            throw new InvalidOperationException(
+                $"Annotation '{target.Name}' is not a file-attachment annotation.");
+        if (_updates.Any(value => SameIdentity(value.Reference, target.Reference)
+                && value.UpdateFileAttachment))
+            throw new ArgumentException(
+                $"Annotation '{target.Name}' already has a pending attachment update.",
+                nameof(annotationIndex));
+        PdfIndirectReference fileSpecification =
+            FindEmbeddedFileSpecification(fileName);
+        _updates.Add(new PendingAnnotationUpdate(target.PageIndex, target.Name,
+            target.Reference, target.Dictionary, false, null, false, null, false,
+            UpdateFileAttachment: true, FileSpecification: fileSpecification));
+        return this;
+    }
+
+    /// <summary>Changes a link annotation to open an absolute URI.</summary>
+    public PdfIncrementalAnnotationEditor SetLinkUriAt(
+        int pageIndex, int annotationIndex, string uri)
+    {
+        PendingRemoval target = FindIndexedUpdateTarget(pageIndex, annotationIndex);
+        EnsureLinkAnnotation(target);
+        AddLinkTargetUpdate(target, PendingLinkTarget.Uri,
+            PdfLinkAnnotationFactory.ValidateUri(uri), null, nameof(annotationIndex));
+        return this;
+    }
+
+    /// <summary>Changes a link annotation to target a page in this document.</summary>
+    public PdfIncrementalAnnotationEditor SetLinkDestinationAt(
+        int pageIndex, int annotationIndex, int destinationPageIndex,
+        PdfDestination? destination = null)
+    {
+        ValidatePage(destinationPageIndex);
+        PendingRemoval target = FindIndexedUpdateTarget(pageIndex, annotationIndex);
+        EnsureLinkAnnotation(target);
+        AddLinkTargetUpdate(target, PendingLinkTarget.Page, null,
+            (destinationPageIndex, destination ?? PdfDestination.FitPage()),
+            nameof(annotationIndex));
+        return this;
+    }
+
+    /// <summary>Changes a link annotation to target an existing named destination.</summary>
+    public PdfIncrementalAnnotationEditor SetLinkNamedDestinationAt(
+        int pageIndex, int annotationIndex, string destinationName)
+    {
+        if (string.IsNullOrWhiteSpace(destinationName)
+            || !HasNamedDestination(destinationName))
+            throw new ArgumentException(
+                "The named destination has not been defined.", nameof(destinationName));
+        PendingRemoval target = FindIndexedUpdateTarget(pageIndex, annotationIndex);
+        EnsureLinkAnnotation(target);
+        AddLinkTargetUpdate(target, PendingLinkTarget.Named,
+            destinationName, null, nameof(annotationIndex));
+        return this;
+    }
+
     /// <summary>Adds a text note with optional popup, reply, and workflow state.</summary>
     public PdfIncrementalAnnotationEditor AddTextNote(
         int pageIndex, double x, double y, string contents,
@@ -190,35 +314,8 @@ public sealed class PdfIncrementalAnnotationEditor
             throw new ArgumentOutOfRangeException(nameof(state));
         if (!Enum.IsDefined(replyType))
             throw new ArgumentOutOfRangeException(nameof(replyType));
-        Dictionary<string, PdfIndirectReference> existingNames =
-            ExistingAnnotationNames();
-        foreach (PendingRemoval removal in _removals)
-            existingNames.Remove(removal.Name);
-        IEnumerable<string> pendingNames = _annotations.OfType<PendingTextNote>()
-            .Where(note => note.Name is not null).Select(note => note.Name!);
-        if (name is not null)
-        {
-            if (string.IsNullOrWhiteSpace(name))
-                throw new ArgumentException(
-                    "Annotation names cannot be empty.", nameof(name));
-            if (existingNames.ContainsKey(name)
-                || pendingNames.Contains(name, StringComparer.Ordinal))
-                throw new ArgumentException(
-                    $"A text-note annotation named '{name}' already exists.",
-                    nameof(name));
-        }
-        if (inReplyTo is not null)
-        {
-            if (string.IsNullOrWhiteSpace(inReplyTo))
-                throw new ArgumentException(
-                    "Reply targets cannot be empty.", nameof(inReplyTo));
-            if (!existingNames.ContainsKey(inReplyTo)
-                && !pendingNames.Contains(inReplyTo, StringComparer.Ordinal))
-                throw new ArgumentException(
-                    $"The reply target '{inReplyTo}' must name an existing or earlier text-note annotation.",
-                    nameof(inReplyTo));
-        }
-        else if (replyType != PdfAnnotationReplyType.Reply)
+        ValidatePendingAnnotationIdentity(pageIndex, name, inReplyTo);
+        if (inReplyTo is null && replyType != PdfAnnotationReplyType.Reply)
             throw new ArgumentException(
                 "A grouped reply requires an annotation target.", nameof(replyType));
         _annotations.Add(new PendingTextNote(
@@ -232,71 +329,81 @@ public sealed class PdfIncrementalAnnotationEditor
     public PdfIncrementalAnnotationEditor AddHighlight(
         int pageIndex, double x, double y, double width, double height,
         string? contents = null, PdfRgbColor? color = null, double opacity = 0.35,
-        PdfAnnotationMetadata? annotationMetadata = null)
+        PdfAnnotationMetadata? annotationMetadata = null,
+        string? name = null, string? inReplyTo = null)
         => AddTextMarkup(PdfTextMarkupType.Highlight, pageIndex, x, y, width, height,
-            contents, color ?? PdfRgbColor.Yellow, opacity, annotationMetadata);
+            contents, color ?? PdfRgbColor.Yellow, opacity, annotationMetadata,
+            name, inReplyTo);
 
     /// <summary>Adds a highlight over one or more text quadrilaterals.</summary>
     public PdfIncrementalAnnotationEditor AddHighlight(
         int pageIndex, IReadOnlyList<PdfTextQuad> quads,
         string? contents = null, PdfRgbColor? color = null, double opacity = 0.35,
-        PdfAnnotationMetadata? annotationMetadata = null)
+        PdfAnnotationMetadata? annotationMetadata = null,
+        string? name = null, string? inReplyTo = null)
         => AddTextMarkup(PdfTextMarkupType.Highlight, pageIndex, quads,
-            contents, color ?? PdfRgbColor.Yellow, opacity, annotationMetadata);
+            contents, color ?? PdfRgbColor.Yellow, opacity, annotationMetadata,
+            name, inReplyTo);
 
     /// <summary>Adds an underline over a rectangular text region.</summary>
     public PdfIncrementalAnnotationEditor AddUnderline(
         int pageIndex, double x, double y, double width, double height,
         string? contents = null, PdfRgbColor? color = null, double opacity = 1,
-        PdfAnnotationMetadata? annotationMetadata = null)
+        PdfAnnotationMetadata? annotationMetadata = null,
+        string? name = null, string? inReplyTo = null)
         => AddTextMarkup(PdfTextMarkupType.Underline, pageIndex, x, y, width, height,
             contents, color ?? new PdfRgbColor(0, 0.35, 0.9), opacity,
-            annotationMetadata);
+            annotationMetadata, name, inReplyTo);
 
     /// <summary>Adds an underline over one or more text quadrilaterals.</summary>
     public PdfIncrementalAnnotationEditor AddUnderline(
         int pageIndex, IReadOnlyList<PdfTextQuad> quads,
         string? contents = null, PdfRgbColor? color = null, double opacity = 1,
-        PdfAnnotationMetadata? annotationMetadata = null)
+        PdfAnnotationMetadata? annotationMetadata = null,
+        string? name = null, string? inReplyTo = null)
         => AddTextMarkup(PdfTextMarkupType.Underline, pageIndex, quads,
             contents, color ?? new PdfRgbColor(0, 0.35, 0.9), opacity,
-            annotationMetadata);
+            annotationMetadata, name, inReplyTo);
 
     /// <summary>Adds a strikeout over a rectangular text region.</summary>
     public PdfIncrementalAnnotationEditor AddStrikeOut(
         int pageIndex, double x, double y, double width, double height,
         string? contents = null, PdfRgbColor? color = null, double opacity = 1,
-        PdfAnnotationMetadata? annotationMetadata = null)
+        PdfAnnotationMetadata? annotationMetadata = null,
+        string? name = null, string? inReplyTo = null)
         => AddTextMarkup(PdfTextMarkupType.StrikeOut, pageIndex, x, y, width, height,
             contents, color ?? new PdfRgbColor(0.9, 0.1, 0.1), opacity,
-            annotationMetadata);
+            annotationMetadata, name, inReplyTo);
 
     /// <summary>Adds a strikeout over one or more text quadrilaterals.</summary>
     public PdfIncrementalAnnotationEditor AddStrikeOut(
         int pageIndex, IReadOnlyList<PdfTextQuad> quads,
         string? contents = null, PdfRgbColor? color = null, double opacity = 1,
-        PdfAnnotationMetadata? annotationMetadata = null)
+        PdfAnnotationMetadata? annotationMetadata = null,
+        string? name = null, string? inReplyTo = null)
         => AddTextMarkup(PdfTextMarkupType.StrikeOut, pageIndex, quads,
             contents, color ?? new PdfRgbColor(0.9, 0.1, 0.1), opacity,
-            annotationMetadata);
+            annotationMetadata, name, inReplyTo);
 
     /// <summary>Adds a squiggly underline over a rectangular text region.</summary>
     public PdfIncrementalAnnotationEditor AddSquiggly(
         int pageIndex, double x, double y, double width, double height,
         string? contents = null, PdfRgbColor? color = null, double opacity = 1,
-        PdfAnnotationMetadata? annotationMetadata = null)
+        PdfAnnotationMetadata? annotationMetadata = null,
+        string? name = null, string? inReplyTo = null)
         => AddTextMarkup(PdfTextMarkupType.Squiggly, pageIndex, x, y, width, height,
             contents, color ?? new PdfRgbColor(0.9, 0.1, 0.1), opacity,
-            annotationMetadata);
+            annotationMetadata, name, inReplyTo);
 
     /// <summary>Adds a squiggly underline over one or more text quadrilaterals.</summary>
     public PdfIncrementalAnnotationEditor AddSquiggly(
         int pageIndex, IReadOnlyList<PdfTextQuad> quads,
         string? contents = null, PdfRgbColor? color = null, double opacity = 1,
-        PdfAnnotationMetadata? annotationMetadata = null)
+        PdfAnnotationMetadata? annotationMetadata = null,
+        string? name = null, string? inReplyTo = null)
         => AddTextMarkup(PdfTextMarkupType.Squiggly, pageIndex, quads,
             contents, color ?? new PdfRgbColor(0.9, 0.1, 0.1), opacity,
-            annotationMetadata);
+            annotationMetadata, name, inReplyTo);
 
     /// <summary>Adds a free-text annotation with an embedded font and optional callout.</summary>
     public PdfIncrementalAnnotationEditor AddFreeText(
@@ -316,11 +423,13 @@ public sealed class PdfIncrementalAnnotationEditor
         ArgumentNullException.ThrowIfNull(contents);
         ArgumentNullException.ThrowIfNull(font);
         if (!double.IsFinite(fontSize) || fontSize <= 0) throw new ArgumentOutOfRangeException(nameof(fontSize));
-        ValidateStroke(borderWidth, opacity);
-        if (!Enum.IsDefined(alignment))
-            throw new ArgumentOutOfRangeException(nameof(alignment));
         if (!Enum.IsDefined(intent))
             throw new ArgumentOutOfRangeException(nameof(intent));
+        // A border of 0 leaves the box unframed; a callout's line is drawn at the border width, so it needs one.
+        if (borderWidth == 0 && intent != PdfFreeTextIntent.Callout) ValidateStroke(1, opacity);
+        else ValidateStroke(borderWidth, opacity);
+        if (!Enum.IsDefined(alignment))
+            throw new ArgumentOutOfRangeException(nameof(alignment));
         if (!Enum.IsDefined(calloutEnding))
             throw new ArgumentOutOfRangeException(nameof(calloutEnding));
         if (intent == PdfFreeTextIntent.Callout
@@ -343,6 +452,29 @@ public sealed class PdfIncrementalAnnotationEditor
         return this;
     }
 
+    /// <summary>
+    /// Adds free text with a caller-authored normal appearance and separate logical contents.
+    /// The appearance's local bounds are mapped to the annotation rectangle.
+    /// </summary>
+    public PdfIncrementalAnnotationEditor AddFreeText(
+        int pageIndex, double x, double y, double width, double height,
+        string contents, PdfFormXObject normalAppearance,
+        PdfAnnotationMetadata? annotationMetadata = null)
+    {
+        ValidatePage(pageIndex);
+        ValidateRectangle(x, y, width, height);
+        ArgumentNullException.ThrowIfNull(contents);
+        ArgumentNullException.ThrowIfNull(normalAppearance);
+        // Keep the default editing font local to a wrapper so it cannot collide with
+        // resources inside the supplied appearance or alter its drawing operations.
+        var appearance = new PdfFormXObject(normalAppearance.Width, normalAppearance.Height,
+            new PdfContentStreamBuilder().DrawForm(normalAppearance, 0, 0)
+                .BeginText().SetFont(PdfStandardFont.Helvetica, 12).EndText());
+        _annotations.Add(new PendingTypedFreeText(
+            pageIndex, x, y, width, height, contents, appearance, annotationMetadata));
+        return this;
+    }
+
     /// <summary>Adds a line annotation with optional endpoint symbols and dimension intent.</summary>
     public PdfIncrementalAnnotationEditor AddLine(
         int pageIndex, PdfPoint start, PdfPoint end, PdfRgbColor? color = null,
@@ -352,10 +484,15 @@ public sealed class PdfIncrementalAnnotationEditor
         PdfLineEndingStyle startEnding = PdfLineEndingStyle.None,
         PdfLineEndingStyle endEnding = PdfLineEndingStyle.None,
         PdfRgbColor? interiorColor = null,
-        PdfLineAnnotationIntent? intent = null)
+        PdfLineAnnotationIntent? intent = null,
+        PdfMeasurementProfile? measurement = null,
+        double leaderLineLength = 0,
+        double leaderLineExtension = 0,
+        PdfMeasurementCaption? caption = null)
     {
         ValidatePage(pageIndex);
         ValidateStroke(lineWidth, opacity);
+        ValidateCaption(caption, contents);
         double[]? dash = ValidateDashPattern(dashPattern);
         if (!Enum.IsDefined(startEnding))
             throw new ArgumentOutOfRangeException(nameof(startEnding));
@@ -363,12 +500,49 @@ public sealed class PdfIncrementalAnnotationEditor
             throw new ArgumentOutOfRangeException(nameof(endEnding));
         if (intent is not null && !Enum.IsDefined(intent.Value))
             throw new ArgumentOutOfRangeException(nameof(intent));
+        if (measurement is not null)
+        {
+            if (intent is not null && intent != PdfLineAnnotationIntent.Dimension)
+                throw new ArgumentException(
+                    "A measurement profile requires dimension intent.", nameof(intent));
+            intent = PdfLineAnnotationIntent.Dimension;
+        }
+        if (!double.IsFinite(leaderLineLength))
+            throw new ArgumentOutOfRangeException(nameof(leaderLineLength));
+        if (!double.IsFinite(leaderLineExtension) || leaderLineExtension < 0)
+            throw new ArgumentOutOfRangeException(nameof(leaderLineExtension));
+        if (leaderLineExtension > 0 && leaderLineLength == 0)
+            throw new ArgumentException(
+                "A leader-line extension requires a nonzero leader-line length.",
+                nameof(leaderLineExtension));
         if (start == end) throw new ArgumentException("A line must have two distinct endpoints.", nameof(end));
         _annotations.Add(new PendingLine(
             pageIndex, start, end, color ?? new PdfRgbColor(0, 0, 0),
             lineWidth, opacity, contents, annotationMetadata, dash,
-            startEnding, endEnding, interiorColor, intent));
+            startEnding, endEnding, interiorColor, intent, measurement,
+            leaderLineLength, leaderLineExtension, caption));
         return this;
+    }
+
+    /// <summary>
+    /// Adds an editable calibrated distance measurement with a calculated label. Its ends get
+    /// short square ticks so the measured span reads clearly.
+    /// </summary>
+    public PdfIncrementalAnnotationEditor AddDistanceMeasurement(
+        int pageIndex, PdfPoint start, PdfPoint end, PdfMeasurementProfile measurement,
+        PdfRgbColor? color = null, double lineWidth = 1, double opacity = 1,
+        string? contents = null, PdfAnnotationMetadata? annotationMetadata = null,
+        IReadOnlyList<double>? dashPattern = null, PdfMeasurementCaption? caption = null)
+    {
+        ArgumentNullException.ThrowIfNull(measurement);
+        double distance = PdfMeasurement.Distance(measurement,
+            new PdfMeasurementPoint(start.X, start.Y), new PdfMeasurementPoint(end.X, end.Y));
+        string label = contents ?? distance.ToString(
+            $"F{measurement.Precision}", CultureInfo.InvariantCulture)
+            + " " + measurement.UnitSymbol;
+        return AddLine(pageIndex, start, end, color, lineWidth, opacity, label,
+            annotationMetadata, dashPattern, PdfLineEndingStyle.Butt, PdfLineEndingStyle.Butt,
+            intent: PdfLineAnnotationIntent.Dimension, measurement: measurement, caption: caption);
     }
 
     /// <summary>Adds a rectangle annotation with optional fill and dashed border.</summary>
@@ -377,10 +551,11 @@ public sealed class PdfIncrementalAnnotationEditor
         PdfRgbColor? strokeColor = null, PdfRgbColor? fillColor = null,
         double lineWidth = 1, double opacity = 1, string? contents = null,
         PdfAnnotationMetadata? annotationMetadata = null,
-        IReadOnlyList<double>? dashPattern = null)
+        IReadOnlyList<double>? dashPattern = null,
+        string? name = null, string? inReplyTo = null)
         => AddShape(PendingShapeType.Square, pageIndex, x, y, width, height,
             strokeColor, fillColor, lineWidth, opacity, contents, annotationMetadata,
-            dashPattern);
+            dashPattern, name, inReplyTo);
 
     /// <summary>Adds an ellipse annotation with optional fill and dashed border.</summary>
     public PdfIncrementalAnnotationEditor AddEllipse(
@@ -388,10 +563,11 @@ public sealed class PdfIncrementalAnnotationEditor
         PdfRgbColor? strokeColor = null, PdfRgbColor? fillColor = null,
         double lineWidth = 1, double opacity = 1, string? contents = null,
         PdfAnnotationMetadata? annotationMetadata = null,
-        IReadOnlyList<double>? dashPattern = null)
+        IReadOnlyList<double>? dashPattern = null,
+        string? name = null, string? inReplyTo = null)
         => AddShape(PendingShapeType.Circle, pageIndex, x, y, width, height,
             strokeColor, fillColor, lineWidth, opacity, contents, annotationMetadata,
-            dashPattern);
+            dashPattern, name, inReplyTo);
 
     /// <summary>Adds a polyline annotation with optional endpoint symbols and intent.</summary>
     public PdfIncrementalAnnotationEditor AddPolyline(
@@ -402,10 +578,106 @@ public sealed class PdfIncrementalAnnotationEditor
         IReadOnlyList<double>? dashPattern = null,
         PdfRgbColor? interiorColor = null,
         PdfAnnotationMetadata? annotationMetadata = null,
-        PdfVertexAnnotationIntent? intent = null)
+        PdfVertexAnnotationIntent? intent = null,
+        PdfMeasurementProfile? measurement = null,
+        PdfMeasurementCaption? caption = null)
         => AddVertex(pageIndex, vertices, false, color, null, lineWidth,
             opacity, contents, startEnding, endEnding, dashPattern,
-            interiorColor, annotationMetadata, intent);
+            interiorColor, annotationMetadata, intent, measurement, caption);
+
+    /// <summary>
+    /// Adds an editable three-point angle measurement with a calculated label. A positive
+    /// <paramref name="arcRadius"/> also draws the arc between the arms, that many points from the
+    /// vertex, into the appearance.
+    /// </summary>
+    public PdfIncrementalAnnotationEditor AddAngleMeasurement(
+        int pageIndex, PdfPoint first, PdfPoint vertex, PdfPoint second,
+        PdfRgbColor? color = null, double lineWidth = 1, double opacity = 1,
+        int precision = 1, string? contents = null,
+        PdfAnnotationMetadata? annotationMetadata = null,
+        IReadOnlyList<double>? dashPattern = null,
+        PdfMeasurementCaption? caption = null,
+        double? arcRadius = null)
+    {
+        if (precision is < 0 or > 10)
+            throw new ArgumentOutOfRangeException(nameof(precision));
+        if (arcRadius is { } radius && (!double.IsFinite(radius) || radius <= 0))
+            throw new ArgumentOutOfRangeException(nameof(arcRadius));
+        double angle = PdfMeasurement.Angle(
+            new PdfMeasurementPoint(first.X, first.Y),
+            new PdfMeasurementPoint(vertex.X, vertex.Y),
+            new PdfMeasurementPoint(second.X, second.Y));
+        string label = contents ?? angle.ToString($"F{precision}", CultureInfo.InvariantCulture) + " deg";
+        AddPolyline(pageIndex, [first, vertex, second], color,
+            lineWidth, opacity, label, dashPattern: dashPattern,
+            annotationMetadata: annotationMetadata,
+            intent: PdfVertexAnnotationIntent.Dimension, caption: caption);
+        if (arcRadius is { } arc)
+            _annotations[^1] = (PendingVertex)_annotations[^1] with { Arc = AngleArc(first, vertex, second, arc) };
+        return this;
+    }
+
+    // The arc from the first arm to the second the short way round, as a polyline fine enough
+    // to read as a curve (one segment per 7.5 degrees).
+    private static PdfPoint[] AngleArc(PdfPoint first, PdfPoint vertex, PdfPoint second, double radius)
+    {
+        double start = Math.Atan2(first.Y - vertex.Y, first.X - vertex.X);
+        double end = Math.Atan2(second.Y - vertex.Y, second.X - vertex.X);
+        double sweep = end - start;
+        while (sweep > Math.PI) sweep -= 2 * Math.PI;
+        while (sweep < -Math.PI) sweep += 2 * Math.PI;
+        int steps = Math.Max(4, (int)Math.Ceiling(Math.Abs(sweep) / (Math.PI / 24)));
+        var arc = new PdfPoint[steps + 1];
+        for (int step = 0; step <= steps; step++)
+        {
+            double angle = start + sweep * step / steps;
+            arc[step] = new PdfPoint(vertex.X + Math.Cos(angle) * radius, vertex.Y + Math.Sin(angle) * radius);
+        }
+        return arc;
+    }
+
+    /// <summary>Adds an editable closed-path perimeter measurement with a calculated label.</summary>
+    public PdfIncrementalAnnotationEditor AddPerimeterMeasurement(
+        int pageIndex, IReadOnlyList<PdfPoint> vertices, PdfMeasurementProfile measurement,
+        PdfRgbColor? color = null, double lineWidth = 1, double opacity = 1,
+        string? contents = null, PdfAnnotationMetadata? annotationMetadata = null,
+        IReadOnlyList<double>? dashPattern = null, PdfMeasurementCaption? caption = null)
+    {
+        ArgumentNullException.ThrowIfNull(vertices);
+        ArgumentNullException.ThrowIfNull(measurement);
+        PdfMeasurementPoint[] points = [.. vertices.Select(point =>
+            new PdfMeasurementPoint(point.X, point.Y))];
+        double perimeter = PdfMeasurement.Perimeter(measurement, points);
+        string label = contents ?? perimeter.ToString(
+            $"F{measurement.Precision}", CultureInfo.InvariantCulture)
+            + " " + measurement.UnitSymbol;
+        PdfPoint[] closed = vertices.Count > 0 && vertices[0] != vertices[^1]
+            ? [.. vertices, vertices[0]] : [.. vertices];
+        return AddPolyline(pageIndex, closed, color, lineWidth, opacity, label,
+            dashPattern: dashPattern, annotationMetadata: annotationMetadata,
+            intent: PdfVertexAnnotationIntent.Dimension, measurement: measurement,
+            caption: caption);
+    }
+
+    /// <summary>Adds an editable polygon area measurement with a calculated label.</summary>
+    public PdfIncrementalAnnotationEditor AddAreaMeasurement(
+        int pageIndex, IReadOnlyList<PdfPoint> vertices, PdfMeasurementProfile measurement,
+        PdfRgbColor? strokeColor = null, PdfRgbColor? fillColor = null,
+        double lineWidth = 1, double opacity = 1, string? contents = null,
+        PdfAnnotationMetadata? annotationMetadata = null,
+        IReadOnlyList<double>? dashPattern = null, PdfMeasurementCaption? caption = null)
+    {
+        ArgumentNullException.ThrowIfNull(vertices);
+        ArgumentNullException.ThrowIfNull(measurement);
+        double area = PdfMeasurement.Area(measurement, [.. vertices.Select(point =>
+            new PdfMeasurementPoint(point.X, point.Y))]);
+        string label = contents ?? area.ToString(
+            $"F{measurement.Precision}", CultureInfo.InvariantCulture)
+            + " " + measurement.UnitSymbol + "^2";
+        return AddPolygon(pageIndex, vertices, strokeColor, fillColor, lineWidth,
+            opacity, label, dashPattern, annotationMetadata,
+            PdfVertexAnnotationIntent.Dimension, measurement, caption);
+    }
 
     /// <summary>Adds a polygon annotation with optional fill, dash style, and intent.</summary>
     public PdfIncrementalAnnotationEditor AddPolygon(
@@ -414,10 +686,13 @@ public sealed class PdfIncrementalAnnotationEditor
         double lineWidth = 1, double opacity = 1, string? contents = null,
         IReadOnlyList<double>? dashPattern = null,
         PdfAnnotationMetadata? annotationMetadata = null,
-        PdfVertexAnnotationIntent? intent = null)
+        PdfVertexAnnotationIntent? intent = null,
+        PdfMeasurementProfile? measurement = null,
+        PdfMeasurementCaption? caption = null)
         => AddVertex(pageIndex, vertices, true, strokeColor, fillColor,
             lineWidth, opacity, contents, PdfLineEndingStyle.None,
-            PdfLineEndingStyle.None, dashPattern, null, annotationMetadata, intent);
+            PdfLineEndingStyle.None, dashPattern, null, annotationMetadata, intent,
+            measurement, caption);
 
     /// <summary>Adds a single-path ink annotation.</summary>
     public PdfIncrementalAnnotationEditor AddInk(
@@ -445,6 +720,23 @@ public sealed class PdfIncrementalAnnotationEditor
             pageIndex, [.. strokes.Select(stroke => stroke.ToArray())],
             color ?? new PdfRgbColor(0, 0, 0), lineWidth, opacity, contents,
             annotationMetadata, dash));
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a stamp with a caller-authored normal appearance mapped to its rectangle.
+    /// Stamps and other annotations retain their insertion order above existing annotations.
+    /// </summary>
+    public PdfIncrementalAnnotationEditor AddStamp(
+        int pageIndex, double x, double y, double width, double height,
+        PdfFormXObject normalAppearance, string? contents = null,
+        PdfAnnotationMetadata? annotationMetadata = null)
+    {
+        ValidatePage(pageIndex);
+        ValidateRectangle(x, y, width, height);
+        ArgumentNullException.ThrowIfNull(normalAppearance);
+        _annotations.Add(new PendingTypedStamp(
+            pageIndex, x, y, width, height, normalAppearance, contents, annotationMetadata));
         return this;
     }
 
@@ -509,9 +801,9 @@ public sealed class PdfIncrementalAnnotationEditor
         if (!double.IsFinite(opacity) || opacity is < 0 or > 1)
             throw new ArgumentOutOfRangeException(nameof(opacity));
         if (overlayFont is null && overlayText is not null
-            && overlayText.Any(character => character > 0x7F))
+            && !PdfWinAnsiText.CanEncode(overlayText))
             throw new ArgumentException(
-                "Baseline redaction overlay text supports ASCII characters.",
+                "Baseline redaction overlay text supports WinAnsi characters.",
                 nameof(overlayText));
         if (overlayText is not null && overlayFont is null && IsPdfA4())
             throw new InvalidOperationException(
@@ -714,15 +1006,17 @@ public sealed class PdfIncrementalAnnotationEditor
         PendingShapeType type, int pageIndex, double x, double y, double width, double height,
         PdfRgbColor? strokeColor, PdfRgbColor? fillColor,
         double lineWidth, double opacity, string? contents,
-        PdfAnnotationMetadata? metadata, IReadOnlyList<double>? dashPattern)
+        PdfAnnotationMetadata? metadata, IReadOnlyList<double>? dashPattern,
+        string? name = null, string? inReplyTo = null)
     {
         ValidatePage(pageIndex);
         ValidateRectangle(x, y, width, height);
         ValidateStroke(lineWidth, opacity);
+        ValidatePendingAnnotationIdentity(pageIndex, name, inReplyTo);
         double[]? dash = ValidateDashPattern(dashPattern);
         _annotations.Add(new PendingShape(type, pageIndex, x, y, width, height,
             strokeColor ?? new PdfRgbColor(0, 0, 0), fillColor, lineWidth,
-            opacity, contents, metadata, dash));
+            opacity, contents, metadata, dash, name, inReplyTo));
         return this;
     }
 
@@ -732,11 +1026,13 @@ public sealed class PdfIncrementalAnnotationEditor
         double lineWidth, double opacity, string? contents,
         PdfLineEndingStyle startEnding, PdfLineEndingStyle endEnding,
         IReadOnlyList<double>? dashPattern, PdfRgbColor? interiorColor,
-        PdfAnnotationMetadata? metadata, PdfVertexAnnotationIntent? intent)
+        PdfAnnotationMetadata? metadata, PdfVertexAnnotationIntent? intent,
+        PdfMeasurementProfile? measurement, PdfMeasurementCaption? caption)
     {
         ValidatePage(pageIndex);
         ArgumentNullException.ThrowIfNull(vertices);
         ValidateStroke(lineWidth, opacity);
+        ValidateCaption(caption, contents);
         if (!Enum.IsDefined(startEnding))
             throw new ArgumentOutOfRangeException(nameof(startEnding));
         if (!Enum.IsDefined(endEnding))
@@ -746,6 +1042,13 @@ public sealed class PdfIncrementalAnnotationEditor
         if (!closed && intent == PdfVertexAnnotationIntent.Cloud)
             throw new ArgumentException(
                 "Cloud intent is only valid for polygons.", nameof(intent));
+        if (measurement is not null)
+        {
+            if (intent is not null && intent != PdfVertexAnnotationIntent.Dimension)
+                throw new ArgumentException(
+                    "A measurement profile requires dimension intent.", nameof(intent));
+            intent = PdfVertexAnnotationIntent.Dimension;
+        }
         double[]? dash = ValidateDashPattern(dashPattern);
         int minimum = closed ? 3 : 2;
         if (vertices.Count < minimum)
@@ -759,14 +1062,21 @@ public sealed class PdfIncrementalAnnotationEditor
         _annotations.Add(new PendingVertex(pageIndex, values, closed,
             strokeColor ?? new PdfRgbColor(0, 0, 0), fillColor, lineWidth,
             opacity, contents, startEnding, endEnding, dash, interiorColor,
-            metadata, intent));
+            metadata, intent, measurement, caption));
         return this;
+    }
+
+    private static void ValidateCaption(PdfMeasurementCaption? caption, string? contents)
+    {
+        if (caption is not null && string.IsNullOrWhiteSpace(contents))
+            throw new ArgumentException(
+                "A caption shows the annotation contents, so it requires contents.", nameof(caption));
     }
 
     private PdfIncrementalAnnotationEditor AddTextMarkup(
         PdfTextMarkupType type, int pageIndex, double x, double y, double width, double height,
         string? contents, PdfRgbColor color, double opacity,
-        PdfAnnotationMetadata? metadata)
+        PdfAnnotationMetadata? metadata, string? name = null, string? inReplyTo = null)
     {
         ValidatePage(pageIndex);
         ValidateRectangle(x, y, width, height);
@@ -774,29 +1084,118 @@ public sealed class PdfIncrementalAnnotationEditor
             throw new ArgumentOutOfRangeException(nameof(opacity));
         return AddTextMarkup(type, pageIndex,
             [PdfTextQuad.FromRectangle(x, y, width, height)],
-            contents, color, opacity, metadata);
+            contents, color, opacity, metadata, name, inReplyTo);
     }
 
     private PdfIncrementalAnnotationEditor AddTextMarkup(
         PdfTextMarkupType type, int pageIndex,
         IReadOnlyList<PdfTextQuad> quads, string? contents,
-        PdfRgbColor color, double opacity, PdfAnnotationMetadata? metadata)
+        PdfRgbColor color, double opacity, PdfAnnotationMetadata? metadata,
+        string? name = null, string? inReplyTo = null)
     {
         ValidatePage(pageIndex);
         PdfTextQuad[] values = PdfLinkAnnotationFactory.ValidateQuads(quads);
         if (!double.IsFinite(opacity) || opacity is < 0 or > 1)
             throw new ArgumentOutOfRangeException(nameof(opacity));
+        ValidatePendingAnnotationIdentity(pageIndex, name, inReplyTo);
         var (X, Y, Width, Height) = PdfLinkAnnotationFactory.Bounds(values);
         _annotations.Add(new PendingTextMarkup(
             type, pageIndex, X, Y, Width, Height,
-            values, contents, color, opacity, metadata));
+            values, contents, color, opacity, metadata, name, inReplyTo));
         return this;
     }
+
+    private void ValidatePendingAnnotationIdentity(
+        int pageIndex, string? name, string? inReplyTo)
+    {
+        Dictionary<(int PageIndex, string Name), PdfIndirectReference> existing =
+            ExistingAnnotationNames();
+        foreach (PendingRemoval removal in _removals)
+            existing.Remove((removal.PageIndex, removal.Name));
+        (int PageIndex, string Name)[] known = [.. existing.Keys.Concat(_annotations
+            .Where(value => PendingName(value) is not null)
+            .Select(value => (value.PageIndex, PendingName(value)!)))];
+        if (name is not null && (string.IsNullOrWhiteSpace(name)
+            || known.Contains((pageIndex, name))))
+            throw new ArgumentException(
+                "Annotation names must be nonempty and unique on their page.", nameof(name));
+        if (inReplyTo is not null && (string.IsNullOrWhiteSpace(inReplyTo)
+            || ReplyTargetKey(known, pageIndex, inReplyTo) is null))
+            throw new ArgumentException(
+                "A reply target must name an existing or earlier annotation.", nameof(inReplyTo));
+        if (name is null) return;
+        (int PageIndex, string Name)[] withName = [.. known, (pageIndex, name)];
+        foreach (PendingAnnotation annotation in _annotations)
+            if (PendingReplyTarget(annotation) is string target
+                && target == name
+                && ReplyTargetKey(known, annotation.PageIndex, target)
+                    != ReplyTargetKey(withName, annotation.PageIndex, target))
+                throw new ArgumentException(
+                    "This name would change what an earlier reply points at.", nameof(name));
+    }
+
+    private void EnsureRemovalKeepsReplyTargets(PendingRemoval removal)
+    {
+        // Only a pending reply can lose its target. Without one there is nothing to check, and reading every
+        // annotation name in the file for each removal made removing one annotation per page quadratic.
+        if (!_annotations.Any(annotation => PendingReplyTarget(annotation) is not null)) return;
+        Dictionary<(int PageIndex, string Name), PdfIndirectReference> existing =
+            ExistingAnnotationNames();
+        foreach (PendingRemoval earlier in _removals)
+            existing.Remove((earlier.PageIndex, earlier.Name));
+        (int PageIndex, string Name)[] known = [.. existing.Keys.Concat(_annotations
+            .Where(value => PendingName(value) is not null)
+            .Select(value => (value.PageIndex, PendingName(value)!)))];
+        (int PageIndex, string Name)[] remaining =
+            [.. known.Where(key => key != (removal.PageIndex, removal.Name))];
+        foreach (PendingAnnotation annotation in _annotations)
+            if (PendingReplyTarget(annotation) is string target
+                && ReplyTargetKey(known, annotation.PageIndex, target)
+                    != ReplyTargetKey(remaining, annotation.PageIndex, target))
+                throw new ArgumentException(
+                    "A pending reply points at this annotation.", nameof(removal));
+    }
+
+    private static string? PendingReplyTarget(PendingAnnotation annotation) => annotation switch
+    {
+        PendingTextNote note => note.InReplyTo,
+        PendingTextMarkup markup => markup.InReplyTo,
+        PendingShape shape => shape.InReplyTo,
+        _ => null
+    };
+
+    // /NM is page-scoped: prefer the reply's own page, and accept another page only when
+    // exactly one annotation in the document carries the name.
+    private static (int PageIndex, string Name)? ReplyTargetKey(
+        IEnumerable<(int PageIndex, string Name)> names, int pageIndex, string target)
+    {
+        (int PageIndex, string Name)[] matches = [.. names.Where(value =>
+            string.Equals(value.Name, target, StringComparison.Ordinal))];
+        if (matches.Contains((pageIndex, target))) return (pageIndex, target);
+        return matches.Length == 1 ? matches[0] : null;
+    }
+
+    private static PdfIndirectReference ReplyTarget(
+        Dictionary<(int PageIndex, string Name), PdfIndirectReference> names,
+        int pageIndex, string target) =>
+        ReplyTargetKey(names.Keys, pageIndex, target) is { } key
+            ? names[key]
+            : throw new InvalidOperationException(
+                $"Reply target '{target}' does not identify one annotation.");
+
+    private static string? PendingName(PendingAnnotation annotation) => annotation switch
+    {
+        PendingTextNote note => note.Name,
+        PendingTextMarkup markup => markup.Name,
+        PendingShape shape => shape.Name,
+        _ => null
+    };
 
     /// <summary>Validates pending annotation edits and appends one incremental revision.</summary>
     public byte[] Build(PdfIncrementalUpdateWriteOptions? options = null)
     {
-        if (_annotations.Count == 0 && _removals.Count == 0 && _updates.Count == 0)
+        if (_annotations.Count == 0 && _removals.Count == 0 && _updates.Count == 0
+            && _viewports.Count == 0)
             throw new InvalidOperationException("The incremental annotation update is empty.");
         if (_document.PasswordAuthenticationRole == PdfPasswordAuthenticationRole.User
             && (_document.DeclaredPermissions is not PdfDocumentPermissions permissions
@@ -809,7 +1208,7 @@ public sealed class PdfIncrementalAnnotationEditor
             && certification != PdfSignatureCertificationPermission.FormFillingSignaturesAndAnnotations)
             throw new InvalidOperationException(
                 "The document certification signature prohibits annotation changes.");
-        var update = new PdfIncrementalUpdateBuilder(_document);
+        var update = new PdfIncrementalUpdateBuilder(_document, permissionsCheckedByCaller: true);
         ApplyRequiredVersionUpgrade(update);
         ApplyAnnotationUpdates(update);
         var allocated = _annotations.Select(annotation => new AllocatedAnnotation(
@@ -823,22 +1222,33 @@ public sealed class PdfIncrementalAnnotationEditor
             ? []
             : PrepareTaggedAnnotationStructure(update, allocated);
         Dictionary<TrueTypeFont, EditorFontBinding> fonts = AllocateFonts(update);
-        PdfIndirectReference? baselineRedactionFont = _annotations
+        // One plain Helvetica serves redaction overlay text and measurement captions.
+        PdfIndirectReference? baselineHelvetica = _annotations
             .OfType<PendingRedaction>().Any(value =>
                 value.OverlayText is not null && value.OverlayFont is null)
+            || _annotations.Any(value => value is PendingLine { Caption: not null }
+                or PendingVertex { Caption: not null })
             ? update.AddObject(Dictionary(
                 ("Type", Name("Font")), ("Subtype", Name("Type1")),
                 ("BaseFont", Name("Helvetica")),
                 ("Encoding", Name("WinAnsiEncoding"))))
             : null;
         Dictionary<PdfImage, PdfIndirectReference> images = AllocateImages(update);
-        Dictionary<string, PdfIndirectReference> annotationNames =
+        Dictionary<PdfFormXObject, PdfStream> typedAppearances = ImportTypedAppearances(update, _annotations
+            .Select(annotation => annotation switch
+            {
+                PendingTypedFreeText text => text.Appearance,
+                PendingTypedStamp stamp => stamp.Appearance,
+                _ => null
+            }).OfType<PdfFormXObject>());
+        Dictionary<(int PageIndex, string Name), PdfIndirectReference> annotationNames =
             ExistingAnnotationNames();
         foreach (PendingRemoval removal in _removals)
-            annotationNames.Remove(removal.Name);
+            annotationNames.Remove((removal.PageIndex, removal.Name));
         foreach (AllocatedAnnotation item in allocated)
-            if (item.Definition is PendingTextNote { Name: not null } named)
-                annotationNames.Add(named.Name, item.AnnotationReference);
+            if (PendingName(item.Definition) is string name)
+                annotationNames.Add((item.Definition.PageIndex, name),
+                    item.AnnotationReference);
 
         foreach (AllocatedAnnotation item in allocated)
         {
@@ -860,9 +1270,22 @@ public sealed class PdfIncrementalAnnotationEditor
                 case PendingTextMarkup markup:
                     update.SetObject(item.AnnotationReference,
                         WithStructureParent(TextMarkupDictionary(markup, page.Reference,
-                            item.AnnotationReference, item.AppearanceReference!), item,
+                            item.AnnotationReference, item.AppearanceReference!,
+                            annotationNames), item,
                             structureParentKeys));
                     update.SetObject(item.AppearanceReference!, TextMarkupAppearance(markup));
+                    break;
+                case PendingTypedFreeText typedFreeText:
+                    var typedEntries = CommonEntries("FreeText", typedFreeText.X, typedFreeText.Y,
+                        typedFreeText.Width, typedFreeText.Height, page.Reference,
+                        item.AnnotationReference, item.AppearanceReference!, new PdfRgbColor(0, 0, 0),
+                        1, typedFreeText.Contents, typedFreeText.Metadata);
+                    typedEntries.Add(("DA", Latin1String(
+                        $"{NameToken(typedFreeText.Appearance.Fonts[PdfStandardFont.Helvetica])} 12 Tf 0 g")));
+                    typedEntries.Add(("BS", BorderStyle(0)));
+                    update.SetObject(item.AnnotationReference,
+                        WithStructureParent(Dictionary([.. typedEntries]), item, structureParentKeys));
+                    update.SetObject(item.AppearanceReference!, typedAppearances[typedFreeText.Appearance]);
                     break;
                 case PendingFreeText freeText:
                     EditorFontBinding binding = fonts[freeText.Font];
@@ -879,12 +1302,14 @@ public sealed class PdfIncrementalAnnotationEditor
                         WithStructureParent(LineDictionary(line, page.Reference,
                             item.AnnotationReference, item.AppearanceReference!), item,
                             structureParentKeys));
-                    update.SetObject(item.AppearanceReference!, LineAppearance(line));
+                    update.SetObject(item.AppearanceReference!,
+                        LineAppearance(line, baselineHelvetica));
                     break;
                 case PendingShape shape:
                     update.SetObject(item.AnnotationReference,
                         WithStructureParent(ShapeDictionary(shape, page.Reference,
-                            item.AnnotationReference, item.AppearanceReference!), item,
+                            item.AnnotationReference, item.AppearanceReference!,
+                            annotationNames), item,
                             structureParentKeys));
                     update.SetObject(item.AppearanceReference!, ShapeAppearance(shape));
                     break;
@@ -893,7 +1318,8 @@ public sealed class PdfIncrementalAnnotationEditor
                         WithStructureParent(VertexDictionary(vertex, page.Reference,
                             item.AnnotationReference, item.AppearanceReference!), item,
                             structureParentKeys));
-                    update.SetObject(item.AppearanceReference!, VertexAppearance(vertex));
+                    update.SetObject(item.AppearanceReference!,
+                        VertexAppearance(vertex, baselineHelvetica));
                     break;
                 case PendingInk ink:
                     update.SetObject(item.AnnotationReference,
@@ -901,6 +1327,15 @@ public sealed class PdfIncrementalAnnotationEditor
                             item.AnnotationReference, item.AppearanceReference!), item,
                             structureParentKeys));
                     update.SetObject(item.AppearanceReference!, InkAppearance(ink));
+                    break;
+                case PendingTypedStamp typedStamp:
+                    update.SetObject(item.AnnotationReference,
+                        WithStructureParent(Dictionary([.. CommonEntries("Stamp",
+                            typedStamp.X, typedStamp.Y, typedStamp.Width, typedStamp.Height,
+                            page.Reference, item.AnnotationReference, item.AppearanceReference!,
+                            new PdfRgbColor(0, 0, 0), 1, typedStamp.Contents, typedStamp.Metadata)]),
+                            item, structureParentKeys));
+                    update.SetObject(item.AppearanceReference!, typedAppearances[typedStamp.Appearance]);
                     break;
                 case PendingImageStamp stamp:
                     update.SetObject(item.AnnotationReference,
@@ -921,7 +1356,7 @@ public sealed class PdfIncrementalAnnotationEditor
                     EditorFontBinding? redactionFont = redaction.OverlayFont is null
                         ? null : fonts[redaction.OverlayFont];
                     PdfIndirectReference? fontReference = redactionFont?.Type0Reference
-                        ?? baselineRedactionFont;
+                        ?? baselineHelvetica;
                     PdfName? fontResource = redaction.OverlayText is null
                         ? null : redactionFont?.Resource ?? Name("Helv");
                     update.SetObject(item.AnnotationReference,
@@ -962,6 +1397,7 @@ public sealed class PdfIncrementalAnnotationEditor
             }
         }
 
+        var replacedPages = new HashSet<int>();
         foreach (int pageIndex in allocated.Select(item => item.Definition.PageIndex)
                      .Concat(_removals.Select(item => item.PageIndex)).Distinct())
         {
@@ -976,8 +1412,12 @@ public sealed class PdfIncrementalAnnotationEditor
                     {
                         (item.AnnotationReference, AllocatedAnnotationName(item)),
                         (item.PopupReference, $"KillerPDF-Popup-{item.PopupReference.ObjectNumber}")
-                    }), pageRemovals);
+                    }), replacedPages, pageRemovals);
         }
+        foreach (int pageIndex in _viewports.Keys)
+            if (!replacedPages.Contains(pageIndex))
+                update.ReplaceObject(_pages[pageIndex].Reference.ObjectNumber,
+                    PageDictionary(_pages[pageIndex]));
         return update.Build(options);
     }
 
@@ -987,11 +1427,12 @@ public sealed class PdfIncrementalAnnotationEditor
         {
             PendingTextNote => "Note",
             PendingTextMarkup markup => markup.Type.ToString(),
-            PendingFreeText => "FreeText",
+            PendingFreeText or PendingTypedFreeText => "FreeText",
             PendingLine => "Line",
             PendingShape shape => shape.Type.ToString(),
             PendingVertex vertex => vertex.Closed ? "Polygon" : "PolyLine",
             PendingInk => "Ink",
+            PendingTypedStamp => "Stamp",
             PendingImageStamp => "Image",
             PendingCaret => "Caret",
             PendingRedaction => "Redact",
@@ -1109,6 +1550,17 @@ public sealed class PdfIncrementalAnnotationEditor
         }
         foreach (AllocatedAnnotation annotation in annotations)
         {
+            // Caller-authored annotations with no logical contents can carry editing data.
+            // Explicitly hidden carriers have no reading-order item; visible annotations still require one.
+            bool hiddenCarrier = annotation.Definition switch
+            {
+                PendingTypedFreeText { Contents: "", Metadata: { Flags: var flags } } =>
+                    (flags & PdfAnnotationFlags.Hidden) != 0,
+                PendingTypedStamp { Contents: "", Metadata: { Flags: var flags } } =>
+                    (flags & PdfAnnotationFlags.Hidden) != 0,
+                _ => false
+            };
+            if (hiddenCarrier) continue;
             string description = AnnotationDescription(annotation.Definition);
             if (string.IsNullOrWhiteSpace(description))
                 throw new InvalidOperationException(
@@ -1515,10 +1967,12 @@ public sealed class PdfIncrementalAnnotationEditor
         PendingTextNote value => value.Contents,
         PendingTextMarkup value => value.Contents ?? string.Empty,
         PendingFreeText value => value.Contents,
+        PendingTypedFreeText value => value.Contents,
         PendingLine value => value.Contents ?? string.Empty,
         PendingShape value => value.Contents ?? string.Empty,
         PendingVertex value => value.Contents ?? string.Empty,
         PendingInk value => value.Contents ?? string.Empty,
+        PendingTypedStamp value => value.Contents ?? string.Empty,
         PendingImageStamp value => value.Contents ?? string.Empty,
         PendingCaret value => value.Contents ?? string.Empty,
         PendingRedaction value => value.Contents ?? string.Empty,
@@ -1587,15 +2041,18 @@ public sealed class PdfIncrementalAnnotationEditor
         }
     }
 
-    private Dictionary<string, PdfIndirectReference> ExistingAnnotationNames()
+    private Dictionary<(int PageIndex, string Name), PdfIndirectReference> ExistingAnnotationNames()
     {
-        var result = new Dictionary<string, PdfIndirectReference>(StringComparer.Ordinal);
+        var result = new Dictionary<(int PageIndex, string Name), PdfIndirectReference>();
         foreach (PdfPageTreeEntry page in _pages)
         {
             if (!page.Dictionary.TryGetValue(AnnotsName, out PdfObject? annotsValue))
                 continue;
             PdfObject resolvedAnnots = ResolveValue(annotsValue,
                 $"Page {page.Index + 1} /Annots value");
+            // A null annotation list is a page with no annotations.
+            if (resolvedAnnots is PdfNull)
+                continue;
             if (resolvedAnnots is not PdfArray annotations)
                 throw new InvalidOperationException(
                     $"Page {page.Index + 1} /Annots value is not an array.");
@@ -1613,7 +2070,7 @@ public sealed class PdfIncrementalAnnotationEditor
                     throw new InvalidOperationException(
                         $"Page {page.Index + 1} annotation /NM value is not a string.");
                 string name = DecodePdfString(text);
-                if (!result.TryAdd(name, reference))
+                if (!result.TryAdd((page.Index, name), reference))
                     throw new InvalidOperationException(
                         $"Page {page.Index + 1} /Annots contains duplicate /NM values.");
             }
@@ -1694,6 +2151,16 @@ public sealed class PdfIncrementalAnnotationEditor
                 "A popup annotation must be updated through its parent annotation.");
     }
 
+    private void EnsureLinkAnnotation(PendingRemoval target)
+    {
+        if (!target.Dictionary.TryGetValue(Name("Subtype"), out PdfObject? subtypeValue)
+            || ResolveValue(subtypeValue,
+                $"Annotation '{target.Name}' subtype") is not PdfName subtype
+            || subtype.ValueAsLatin1() != "Link")
+            throw new InvalidOperationException(
+                $"Annotation '{target.Name}' is not a link annotation.");
+    }
+
     private void AddContentsUpdate(
         PendingRemoval target, string? contents, string parameterName)
     {
@@ -1717,6 +2184,21 @@ public sealed class PdfIncrementalAnnotationEditor
                 parameterName);
         _updates.Add(new PendingAnnotationUpdate(target.PageIndex, target.Name,
             target.Reference, target.Dictionary, false, null, true, metadata, false));
+    }
+
+    private void AddLinkTargetUpdate(
+        PendingRemoval target, PendingLinkTarget linkTarget, string? linkName,
+        (int PageIndex, PdfDestination Destination)? pageTarget,
+        string parameterName)
+    {
+        if (_updates.Any(value => SameIdentity(value.Reference, target.Reference)
+                && value.UpdateLinkTarget))
+            throw new ArgumentException(
+                $"Annotation '{target.Name}' already has a pending link-target update.",
+                parameterName);
+        _updates.Add(new PendingAnnotationUpdate(target.PageIndex, target.Name,
+            target.Reference, target.Dictionary, false, null, false, null, false,
+            true, linkTarget, linkName, pageTarget));
     }
 
     private void EnsureNotPendingUpdate(PendingRemoval target)
@@ -1765,6 +2247,34 @@ public sealed class PdfIncrementalAnnotationEditor
                     entries[Name("BS")] = Dictionary(("W", new PdfInteger(0)));
                     entries[Name("Border")] = new PdfArray([
                         new PdfInteger(0), new PdfInteger(0), new PdfInteger(0)]);
+                }
+                if (change.UpdateFileAttachmentIcon)
+                {
+                    entries[Name("Name")] = Name(change.FileAttachmentIcon.ToString());
+                    entries.Remove(Name("AP"));
+                }
+                if (change.UpdateFileAttachment)
+                    entries[Name("FS")] = change.FileSpecification!;
+                if (change.UpdateLinkTarget)
+                {
+                    entries.Remove(Name("A"));
+                    entries.Remove(Name("Dest"));
+                    switch (change.LinkTarget)
+                    {
+                        case PendingLinkTarget.Uri:
+                            entries[Name("A")] = PdfLinkAnnotationFactory.UriAction(
+                                change.LinkName!);
+                            break;
+                        case PendingLinkTarget.Page:
+                            entries[Name("Dest")] = change.PageTarget!.Value.Destination.ToArray(
+                                _pages[change.PageTarget.Value.PageIndex].Reference);
+                            break;
+                        case PendingLinkTarget.Named:
+                            entries[Name("Dest")] = UnicodeString(change.LinkName!);
+                            break;
+                        default:
+                            throw new InvalidOperationException("Unknown link target.");
+                    }
                 }
             }
             update.ReplaceObject(first.Reference.ObjectNumber,
@@ -2034,7 +2544,7 @@ public sealed class PdfIncrementalAnnotationEditor
     private void AppendPageAnnotations(
         PdfIncrementalUpdateBuilder update, PdfPageTreeEntry page,
         IEnumerable<(PdfIndirectReference Reference, string Name)> additions,
-        IReadOnlyList<PendingRemoval>? removals = null)
+        ISet<int> replacedPages, IReadOnlyList<PendingRemoval>? removals = null)
     {
         var pending = additions.ToArray();
         var removed = (removals ?? []).SelectMany(value =>
@@ -2046,10 +2556,11 @@ public sealed class PdfIncrementalAnnotationEditor
         var values = new List<PdfObject>();
         var annotationIdentities = new HashSet<(int ObjectNumber, int Generation)>();
         var annotationNames = new HashSet<string>(StringComparer.Ordinal);
-        if (page.Dictionary.TryGetValue(AnnotsName, out PdfObject existing))
+        // A null annotation list is a page with no annotations, so the page gets a new list.
+        if (page.Dictionary.TryGetValue(AnnotsName, out PdfObject existing)
+            && ResolveWithIdentity(existing, $"Page {page.Index + 1} /Annots value") is
+                { Value: not PdfNull } resolvedArray)
         {
-            ResolvedValue resolvedArray = ResolveWithIdentity(existing,
-                $"Page {page.Index + 1} /Annots value");
             PdfArray array = resolvedArray.Value as PdfArray
                 ?? throw new InvalidOperationException($"Page {page.Index + 1} /Annots value is not an array.");
             PrepareExistingAnnotations(array);
@@ -2086,11 +2597,12 @@ public sealed class PdfIncrementalAnnotationEditor
                 {
                     PdfIndirectReference replacementArray = update.AddObject(
                         new PdfArray(values));
-                    PdfDictionary replacementPage = new(page.Dictionary
+                    PdfDictionary replacementPage = new(PageDictionary(page)
                         .Where(entry => !entry.Key.Equals(AnnotsName))
                         .Append(new KeyValuePair<PdfName, PdfObject>(
                             AnnotsName, replacementArray)));
                     update.ReplaceObject(page.Reference.ObjectNumber, replacementPage);
+                    replacedPages.Add(page.Index);
                     return;
                 }
                 update.ReplaceObject(arrayReference.ObjectNumber, new PdfArray(values));
@@ -2099,10 +2611,11 @@ public sealed class PdfIncrementalAnnotationEditor
         }
         else
             AddPendingAnnotations();
-        var replacement = new PdfDictionary(page.Dictionary
+        var replacement = new PdfDictionary(PageDictionary(page)
             .Where(entry => !entry.Key.Equals(AnnotsName))
             .Append(new KeyValuePair<PdfName, PdfObject>(AnnotsName, new PdfArray(values))));
         update.ReplaceObject(page.Reference.ObjectNumber, replacement);
+        replacedPages.Add(page.Index);
 
         void AddPendingAnnotations()
         {
@@ -2435,9 +2948,14 @@ public sealed class PdfIncrementalAnnotationEditor
                 foreach (string key in new[] { "R", "D" })
                     if (appearances.TryGetValue(Name(key), out PdfObject? optionalAppearance))
                         ValidateAppearance(optionalAppearance, $"/{key}");
+                // The Off appearance of a check box or radio button is optional, and a viewer draws
+                // nothing for it, so only another missing state is damage.
                 if (appearanceState is not null
                     && Resolve(normalValue) is PdfDictionary normalStates
-                    && !normalStates.ContainsKey(appearanceState))
+                    && !normalStates.ContainsKey(appearanceState)
+                    && !(appearanceState.ValueAsLatin1() == "Off"
+                        && Resolve(subtype) is PdfName widgetSubtype
+                        && widgetSubtype.ValueAsLatin1() == "Widget"))
                     throw new InvalidOperationException(
                         $"Page {page.Index + 1} annotation /AS value has no matching normal appearance state.");
             }
@@ -2523,7 +3041,7 @@ public sealed class PdfIncrementalAnnotationEditor
     private static PdfDictionary TextNoteDictionary(
         PendingTextNote note, PdfIndirectReference page, PdfIndirectReference annotation,
         PdfIndirectReference appearance, PdfIndirectReference? popup,
-        Dictionary<string, PdfIndirectReference> annotationNames)
+        Dictionary<(int PageIndex, string Name), PdfIndirectReference> annotationNames)
     {
         var entries = new List<(string Name, PdfObject Value)>
         {
@@ -2547,7 +3065,7 @@ public sealed class PdfIncrementalAnnotationEditor
         }
         if (note.InReplyTo is not null)
         {
-            entries.Add(("IRT", annotationNames[note.InReplyTo]));
+            entries.Add(("IRT", ReplyTarget(annotationNames, note.PageIndex, note.InReplyTo)));
             entries.Add(("RT", Name(PdfAnnotationReplyTypeNames.Name(note.ReplyType))));
         }
         if (popup is not null) entries.Add(("Popup", popup));
@@ -2589,7 +3107,8 @@ public sealed class PdfIncrementalAnnotationEditor
 
     private static PdfDictionary TextMarkupDictionary(
         PendingTextMarkup markup, PdfIndirectReference page, PdfIndirectReference annotation,
-        PdfIndirectReference appearance)
+        PdfIndirectReference appearance,
+        Dictionary<(int PageIndex, string Name), PdfIndirectReference> annotationNames)
     {
         var entries = new List<(string Name, PdfObject Value)>
         {
@@ -2605,12 +3124,19 @@ public sealed class PdfIncrementalAnnotationEditor
                 }))),
             ("P", page), ("F", new PdfInteger((int)(markup.Metadata?.Flags
                 ?? PdfAnnotationFlags.Print))),
-            ("NM", Latin1String($"KillerPDF-{markup.Type}-{annotation.ObjectNumber}")),
+            ("NM", markup.Name is null
+                ? Latin1String($"KillerPDF-{markup.Type}-{annotation.ObjectNumber}")
+                : UnicodeString(markup.Name)),
             ("C", ColorArray(markup.Color)), ("CA", Number(markup.Opacity)),
             ("AP", Dictionary(("N", appearance)))
         };
         if (!string.IsNullOrEmpty(markup.Contents))
             entries.Add(("Contents", UnicodeString(markup.Contents)));
+        if (markup.InReplyTo is not null)
+        {
+            entries.Add(("IRT", ReplyTarget(annotationNames, markup.PageIndex, markup.InReplyTo)));
+            entries.Add(("RT", Name("R")));
+        }
         PdfLinkAnnotationFactory.AddMetadata(entries, markup.Metadata);
         return Dictionary([.. entries]);
     }
@@ -2719,6 +3245,40 @@ public sealed class PdfIncrementalAnnotationEditor
         Math.Sqrt(Math.Pow(right.X - left.X, 2)
             + Math.Pow(right.Y - left.Y, 2));
 
+    private static Dictionary<PdfFormXObject, PdfStream> ImportTypedAppearances(
+        PdfIncrementalUpdateBuilder update, IEnumerable<PdfFormXObject> appearances)
+    {
+        var imported = new Dictionary<PdfFormXObject, PdfStream>(ReferenceEqualityComparer.Instance);
+        // The authoring pipeline owns resource serialization and font subsetting. Each group of text-only
+        // appearances is authored into one document, a page each, so they share one subset of each font, and that
+        // document's graph is imported once.
+        foreach (List<PdfFormXObject> group in SharedFontSubsets.Group(
+                     appearances.Distinct(ReferenceEqualityComparer.Instance).Cast<PdfFormXObject>(),
+                     SharedFontSubsets.TextGlyphs))
+            Import(group);
+        return imported;
+
+        void Import(IReadOnlyList<PdfFormXObject> members)
+        {
+            var builder = new PdfDocumentBuilder();
+            foreach (PdfFormXObject appearance in members)
+                builder.AddPage(appearance.Width, appearance.Height,
+                    new PdfContentStreamBuilder().DrawForm(appearance, 0, 0));
+            PdfDocument source = PdfDocument.Open(builder.Build());
+            PdfObject Resolve(PdfObject value) => value is PdfIndirectReference reference
+                ? source.Resolve(reference) : value;
+            var importer = new PdfObjectGraphImporter(source, update, []);
+            IReadOnlyList<PdfPageTreeEntry> pages = PdfPageTree.Read(source).Pages;
+            for (int index = 0; index < members.Count; index++)
+            {
+                var resources = (PdfDictionary)Resolve(pages[index].Dictionary[Name("Resources")]);
+                var forms = (PdfDictionary)Resolve(resources[Name("XObject")]);
+                var form = (PdfStream)Resolve(forms.Single().Value);
+                imported.Add(members[index], (PdfStream)importer.Import(form));
+            }
+        }
+    }
+
     private static PdfDictionary FreeTextDictionary(
         PendingFreeText value, PdfIndirectReference page, PdfIndirectReference annotation,
         PdfIndirectReference appearance, PdfName fontResource)
@@ -2759,8 +3319,11 @@ public sealed class PdfIncrementalAnnotationEditor
         WriteAscii(output,
             $"q\n1 0 0 1 {Format(value.X - bounds.X)} " +
             $"{Format(value.Y - bounds.Y)} cm\n");
-        WriteBox(output, value.Width, value.Height, value.BorderWidth,
-            value.BorderColor, value.FillColor, ellipse: false);
+        if (value.BorderWidth > 0)
+            WriteBox(output, value.Width, value.Height, value.BorderWidth,
+                value.BorderColor, value.FillColor, ellipse: false);
+        else if (value.FillColor is { } fill)
+            WriteAscii(output, $"{ColorOperands(fill)} rg\n0 0 {Format(value.Width)} {Format(value.Height)} re\nf\n");
         WriteFreeText(output, value, fontResource, usage);
         output.Write("Q\nQ\n"u8);
         return Appearance(bounds.Width, bounds.Height, resources, output.ToArray());
@@ -2802,7 +3365,7 @@ public sealed class PdfIncrementalAnnotationEditor
         PendingLine line, PdfIndirectReference page, PdfIndirectReference annotation,
         PdfIndirectReference appearance)
     {
-        Bounds bounds = PointBounds([line.Start, line.End],
+        Bounds bounds = PointBounds(LineBoundsPoints(line),
             LineEndingPadding(line.LineWidth, line.StartEnding, line.EndEnding));
         var entries = CommonEntries("Line", bounds.X, bounds.Y, bounds.Width, bounds.Height,
             page, annotation, appearance, line.Color, line.Opacity,
@@ -2817,12 +3380,189 @@ public sealed class PdfIncrementalAnnotationEditor
             entries.Add(("IC", ColorArray(line.InteriorColor.Value)));
         if (line.Intent.HasValue)
             entries.Add(("IT", Name(PdfAnnotationIntentNames.Name(line.Intent.Value))));
+        if (line.Measurement is not null)
+            entries.Add(("Measure", MeasurementDictionary(line.Measurement, false)));
+        if (line.LeaderLineLength != 0)
+            entries.Add(("LL", Number(line.LeaderLineLength)));
+        if (line.LeaderLineExtension != 0)
+            entries.Add(("LLE", Number(line.LeaderLineExtension)));
+        if (line.Caption is not null)
+        {
+            (double along, double across) = CaptionOffset(line);
+            entries.Add(("Cap", new PdfBoolean(true)));
+            entries.Add(("CP", Name("Inline")));
+            entries.Add(("CO", new PdfArray([Number(along), Number(across)])));
+            entries.Add((CaptionKey, CaptionArray(line.Caption)));
+        }
         return Dictionary([.. entries]);
     }
 
-    private static PdfStream LineAppearance(PendingLine line)
+    // The standard caption offset: along the line from its midpoint, then across it, with the
+    // leader-line offset already applied to the line the caption sits on.
+    private static (double Along, double Across) CaptionOffset(PendingLine line)
     {
-        Bounds bounds = PointBounds([line.Start, line.End],
+        double dx = line.End.X - line.Start.X;
+        double dy = line.End.Y - line.Start.Y;
+        double length = Math.Sqrt(dx * dx + dy * dy);
+        double ux = dx / length, uy = dy / length;
+        double baseX = (line.Start.X + line.End.X) / 2 - uy * line.LeaderLineLength;
+        double baseY = (line.Start.Y + line.End.Y) / 2 + ux * line.LeaderLineLength;
+        double offsetX = line.Caption!.Center.X - baseX;
+        double offsetY = line.Caption.Center.Y - baseY;
+        return (offsetX * ux + offsetY * uy, -offsetX * uy + offsetY * ux);
+    }
+
+    private static PdfArray CaptionArray(PdfMeasurementCaption caption) =>
+        new([Number(caption.Center.X), Number(caption.Center.Y), Number(caption.FontSize)]);
+
+    // The label box, centered on the caption point, sized from Helvetica's widths. On a page turned
+    // a quarter the box stands on its end, so the label inside it reads across where it is shown.
+    // The text starts at the corner that is its lower left as shown.
+    private static (double Left, double Bottom, double Right, double Top, double TextX,
+        double TextY) CaptionBox(string text, PdfMeasurementCaption caption)
+    {
+        double size = caption.FontSize;
+        double width = PdfWinAnsiText.Width("Helvetica", PdfWinAnsiText.Encode(text)) * size;
+        double padding = size * 0.3;
+        double across = width / 2 + padding, up = size / 2 + padding;
+        bool onEnd = caption.Turn is 90 or 270;
+        double halfX = onEnd ? up : across, halfY = onEnd ? across : up;
+        // From the middle to the start of the text's baseline, as shown, turned into the page.
+        (double x, double y) = (-width / 2, -size * 0.36);
+        (double textX, double textY) = caption.Turn switch
+        {
+            90 => (-y, x),
+            180 => (-x, -y),
+            270 => (y, -x),
+            _ => (x, y),
+        };
+        return (caption.Center.X - halfX, caption.Center.Y - halfY, caption.Center.X + halfX,
+            caption.Center.Y + halfY, caption.Center.X + textX, caption.Center.Y + textY);
+    }
+
+    // The text matrix's turn: against the page's, so the label reads upright where it is shown.
+    private static string CaptionTurn(PdfMeasurementCaption caption) => caption.Turn switch
+    {
+        90 => "0 1 -1 0",
+        180 => "-1 0 0 -1",
+        270 => "0 -1 1 0",
+        _ => "1 0 0 1",
+    };
+
+    private static IEnumerable<PdfPoint> CaptionCorners(string? text, PdfMeasurementCaption? caption)
+    {
+        if (caption is null || text is null) return [];
+        var box = CaptionBox(text, caption);
+        return [new PdfPoint(box.Left, box.Bottom), new PdfPoint(box.Right, box.Top)];
+    }
+
+    private static bool DrawsCaption(string? text, PdfMeasurementCaption? caption,
+        PdfIndirectReference? font) =>
+        caption is not null && font is not null && text is not null
+        && PdfWinAnsiText.CanEncode(text);
+
+    // Writes the label over a white box so it stays readable on top of the drawing.
+    private static void WriteCaption(Stream output, string text,
+        PdfMeasurementCaption caption, PdfRgbColor color, Bounds bounds)
+    {
+        var box = CaptionBox(text, caption);
+        WriteAscii(output,
+            $"1 1 1 rg\n{Format(box.Left - bounds.X)} {Format(box.Bottom - bounds.Y)} " +
+            $"{Format(box.Right - box.Left)} {Format(box.Top - box.Bottom)} re\nf\n" +
+            $"BT\n/Helv {Format(caption.FontSize)} Tf\n{ColorOperands(color)} rg\n" +
+            $"{CaptionTurn(caption)} {Format(box.TextX - bounds.X)} {Format(box.TextY - bounds.Y)} Tm\n");
+        output.Write(PdfObjectWriter.Write(new PdfString(
+            PdfWinAnsiText.Encode(text), PdfStringForm.Literal)));
+        output.Write(" Tj\nET\n"u8);
+    }
+
+    private PdfDictionary PageDictionary(PdfPageTreeEntry page)
+    {
+        if (!_viewports.TryGetValue(page.Index, out PendingViewport? viewport))
+            return page.Dictionary;
+        IEnumerable<KeyValuePair<PdfName, PdfObject>> entries = page.Dictionary
+            .Where(entry => !entry.Key.Equals(ViewportsName));
+        if (viewport.Measurement is null) return new PdfDictionary(entries);
+        PdfContentBounds area = viewport.Area ?? PageMediaBox(page);
+        PdfDictionary value = Dictionary(
+            ("Type", Name("Viewport")),
+            ("BBox", new PdfArray([Number(area.Left), Number(area.Bottom),
+                Number(area.Right), Number(area.Top)])),
+            ("Name", UnicodeString(viewport.Measurement.Name)),
+            ("Measure", MeasurementDictionary(viewport.Measurement, true)));
+        return new PdfDictionary(entries.Append(
+            new KeyValuePair<PdfName, PdfObject>(ViewportsName, new PdfArray([value]))));
+    }
+
+    private PdfContentBounds PageMediaBox(PdfPageTreeEntry page)
+    {
+        if ((page.Dictionary.TryGetValue(MediaBoxName, out PdfObject? value)
+                || page.InheritedValues.TryGetValue(MediaBoxName, out value))
+            && ResolveValue(value, $"Page {page.Index + 1} /MediaBox value") is PdfArray box
+            && box.Count == 4)
+        {
+            double[] numbers = new double[4];
+            for (int index = 0; index < 4; index++)
+            {
+                numbers[index] = ResolveValue(box[index],
+                    $"Page {page.Index + 1} /MediaBox entry") switch
+                {
+                    PdfInteger integer => integer.Value,
+                    PdfReal real => real.Value,
+                    _ => double.NaN
+                };
+            }
+            if (numbers.All(double.IsFinite)
+                && numbers[0] != numbers[2] && numbers[1] != numbers[3])
+                return new PdfContentBounds(Math.Min(numbers[0], numbers[2]),
+                    Math.Min(numbers[1], numbers[3]), Math.Max(numbers[0], numbers[2]),
+                    Math.Max(numbers[1], numbers[3]));
+        }
+        throw new InvalidOperationException(
+            $"Page {page.Index + 1} has no usable /MediaBox for a page scale.");
+    }
+
+    // ISO 32000 12.9.1: the first /X format converts default user space to the drawing unit,
+    // and the first /D and /A formats convert from that unit, so they carry a factor of 1. The
+    // profile name is written as the scale ratio text (/R). A feet-and-inches profile counts in
+    // feet and chains an inches format after it, the way Acrobat shows 3 ft 4 in.
+    private static PdfDictionary MeasurementDictionary(
+        PdfMeasurementProfile profile, bool includeArea)
+    {
+        long denominator = 1;
+        for (int index = 0; index < profile.Precision; index++) denominator *= 10;
+        bool feetAndInches = profile.UnitSymbol == FeetAndInches;
+        PdfArray Formats(double conversion) => feetAndInches
+            ? new PdfArray([NumberFormat("ft", conversion, 1), NumberFormat("in", 12, denominator)])
+            : new PdfArray([NumberFormat(profile.UnitSymbol, conversion, denominator)]);
+        PdfArray scale = Formats(profile.UnitsPerPoint);
+        var entries = new List<(string, PdfObject)>
+        {
+            ("Type", Name("Measure")),
+            ("Subtype", Name("RL")),
+            ("R", UnicodeString(profile.Name)),
+            ("X", scale),
+            ("Y", scale),
+            ("D", Formats(1))
+        };
+        if (includeArea)
+            entries.Add(("A", new PdfArray([NumberFormat(
+                "sq " + (feetAndInches ? "ft" : profile.UnitSymbol), 1, denominator)])));
+        return Dictionary([.. entries]);
+    }
+
+    private static PdfDictionary NumberFormat(string unit, double conversion, long denominator) =>
+        Dictionary(
+            ("Type", Name("NumberFormat")),
+            ("U", UnicodeString(unit)),
+            ("C", Number(conversion)),
+            ("F", Name("D")),
+            ("D", new PdfInteger(denominator)),
+            ("FD", new PdfBoolean(true)));
+
+    private static PdfStream LineAppearance(PendingLine line, PdfIndirectReference? font)
+    {
+        Bounds bounds = PointBounds(LineBoundsPoints(line),
             LineEndingPadding(line.LineWidth, line.StartEnding, line.EndEnding));
         using var output = new MemoryStream();
         WriteAscii(output,
@@ -2838,14 +3578,46 @@ public sealed class PdfIncrementalAnnotationEditor
             line.End.X - bounds.X, line.End.Y - bounds.Y,
             line.Start.X - bounds.X, line.Start.Y - bounds.Y,
             line.EndEnding, line.LineWidth, line.Color, line.InteriorColor);
+        if (line.LeaderLineLength != 0)
+        {
+            PdfPoint[] leaders = LineLeaderPoints(line);
+            WriteAscii(output,
+                $"{Format(leaders[0].X - bounds.X)} {Format(leaders[0].Y - bounds.Y)} m\n" +
+                $"{Format(leaders[1].X - bounds.X)} {Format(leaders[1].Y - bounds.Y)} l\n" +
+                $"{Format(leaders[2].X - bounds.X)} {Format(leaders[2].Y - bounds.Y)} m\n" +
+                $"{Format(leaders[3].X - bounds.X)} {Format(leaders[3].Y - bounds.Y)} l\nS\n");
+        }
+        bool caption = DrawsCaption(line.Contents, line.Caption, font);
+        if (caption) WriteCaption(output, line.Contents!, line.Caption!, line.Color, bounds);
         output.Write("Q\n"u8);
         return Appearance(bounds.Width, bounds.Height,
-            OpacityResources(line.Opacity), output.ToArray());
+            caption ? OpacityResources(line.Opacity, (Name("Helv"), font!))
+                : OpacityResources(line.Opacity), output.ToArray());
+    }
+
+    private static IReadOnlyList<PdfPoint> LineBoundsPoints(PendingLine line) =>
+        line.LeaderLineLength == 0
+            ? [line.Start, line.End, .. CaptionCorners(line.Contents, line.Caption)]
+            : [line.Start, line.End, .. LineLeaderPoints(line),
+                .. CaptionCorners(line.Contents, line.Caption)];
+
+    private static PdfPoint[] LineLeaderPoints(PendingLine line)
+    {
+        double dx = line.End.X - line.Start.X;
+        double dy = line.End.Y - line.Start.Y;
+        double distance = Math.Sqrt(dx * dx + dy * dy);
+        double scale = (line.LeaderLineLength + Math.CopySign(
+            line.LeaderLineExtension, line.LeaderLineLength)) / distance;
+        double offsetX = -dy * scale;
+        double offsetY = dx * scale;
+        return [line.Start, new PdfPoint(line.Start.X + offsetX, line.Start.Y + offsetY),
+            line.End, new PdfPoint(line.End.X + offsetX, line.End.Y + offsetY)];
     }
 
     private static PdfDictionary ShapeDictionary(
         PendingShape shape, PdfIndirectReference page, PdfIndirectReference annotation,
-        PdfIndirectReference appearance)
+        PdfIndirectReference appearance,
+        Dictionary<(int PageIndex, string Name), PdfIndirectReference> annotationNames)
     {
         string subtype = shape.Type.ToString();
         var entries = CommonEntries(subtype, shape.X, shape.Y, shape.Width, shape.Height,
@@ -2853,6 +3625,16 @@ public sealed class PdfIncrementalAnnotationEditor
             shape.Contents, shape.Metadata);
         entries.Add(("BS", BorderStyle(shape.LineWidth, shape.DashPattern)));
         if (shape.FillColor.HasValue) entries.Add(("IC", ColorArray(shape.FillColor.Value)));
+        if (shape.Name is not null)
+        {
+            entries.RemoveAll(entry => entry.Name == "NM");
+            entries.Add(("NM", UnicodeString(shape.Name)));
+        }
+        if (shape.InReplyTo is not null)
+        {
+            entries.Add(("IRT", ReplyTarget(annotationNames, shape.PageIndex, shape.InReplyTo)));
+            entries.Add(("RT", Name("R")));
+        }
         return Dictionary([.. entries]);
     }
 
@@ -2874,7 +3656,7 @@ public sealed class PdfIncrementalAnnotationEditor
         double padding = vertex.Closed ? vertex.LineWidth / 2
             : LineEndingPadding(vertex.LineWidth,
                 vertex.StartEnding, vertex.EndEnding);
-        Bounds bounds = PointBounds(vertex.Vertices, padding);
+        Bounds bounds = PointBounds(VertexBoundsPoints(vertex), padding);
         string subtype = vertex.Closed ? "Polygon" : "PolyLine";
         var entries = CommonEntries(subtype, bounds.X, bounds.Y,
             bounds.Width, bounds.Height, page, annotation, appearance,
@@ -2885,6 +3667,9 @@ public sealed class PdfIncrementalAnnotationEditor
         if (vertex.Intent is not null)
             entries.Add(("IT", Name(PdfAnnotationIntentNames.Name(
                 vertex.Intent.Value, vertex.Closed))));
+        if (vertex.Measurement is not null)
+            entries.Add(("Measure", MeasurementDictionary(
+                vertex.Measurement, vertex.Closed)));
         if (vertex.Closed && vertex.FillColor.HasValue)
             entries.Add(("IC", ColorArray(vertex.FillColor.Value)));
         if (!vertex.Closed)
@@ -2895,15 +3680,20 @@ public sealed class PdfIncrementalAnnotationEditor
             if (vertex.InteriorColor.HasValue)
                 entries.Add(("IC", ColorArray(vertex.InteriorColor.Value)));
         }
+        if (vertex.Caption is not null)
+            entries.Add((CaptionKey, CaptionArray(vertex.Caption)));
         return Dictionary([.. entries]);
     }
 
-    private static PdfStream VertexAppearance(PendingVertex vertex)
+    private static IEnumerable<PdfPoint> VertexBoundsPoints(PendingVertex vertex) =>
+        vertex.Vertices.Concat(vertex.Arc ?? []).Concat(CaptionCorners(vertex.Contents, vertex.Caption));
+
+    private static PdfStream VertexAppearance(PendingVertex vertex, PdfIndirectReference? font)
     {
         double padding = vertex.Closed ? vertex.LineWidth / 2
             : LineEndingPadding(vertex.LineWidth,
                 vertex.StartEnding, vertex.EndEnding);
-        Bounds bounds = PointBounds(vertex.Vertices, padding);
+        Bounds bounds = PointBounds(VertexBoundsPoints(vertex), padding);
         using var output = new MemoryStream();
         WriteAscii(output, "q\n/GS1 gs\n");
         if (vertex.FillColor.HasValue)
@@ -2936,9 +3726,19 @@ public sealed class PdfIncrementalAnnotationEditor
                 vertex.EndEnding, vertex.LineWidth,
                 vertex.Color, vertex.InteriorColor);
         }
+        if (vertex.Arc is { Count: >= 2 } arc)
+        {
+            WriteAscii(output, $"{Format(arc[0].X - bounds.X)} {Format(arc[0].Y - bounds.Y)} m\n");
+            foreach (PdfPoint point in arc.Skip(1))
+                WriteAscii(output, $"{Format(point.X - bounds.X)} {Format(point.Y - bounds.Y)} l\n");
+            output.Write("S\n"u8);
+        }
+        bool caption = DrawsCaption(vertex.Contents, vertex.Caption, font);
+        if (caption) WriteCaption(output, vertex.Contents!, vertex.Caption!, vertex.Color, bounds);
         output.Write("Q\n"u8);
         return Appearance(bounds.Width, bounds.Height,
-            OpacityResources(vertex.Opacity), output.ToArray());
+            caption ? OpacityResources(vertex.Opacity, (Name("Helv"), font!))
+                : OpacityResources(vertex.Opacity), output.ToArray());
     }
 
     private static PdfDictionary InkDictionary(
@@ -3044,7 +3844,7 @@ public sealed class PdfIncrementalAnnotationEditor
             entries.Add(("Repeat", new PdfBoolean(value.RepeatOverlayText)));
             entries.Add(("Q", new PdfInteger((int)value.OverlayAlignment)));
             entries.Add(("DA", Latin1String(
-                $"{NameToken(fontResource!)} {Format(value.OverlayFontSize)} Tf 1 1 1 rg")));
+                $"{NameToken(fontResource!)} {Format(value.OverlayFontSize)} Tf {OverlayInk(value.FillColor)} rg")));
         }
         return Dictionary([.. entries]);
     }
@@ -3090,7 +3890,8 @@ public sealed class PdfIncrementalAnnotationEditor
                 double bottom = Math.Min(quad.LowerLeft.Y, quad.LowerRight.Y) - value.Y;
                 double top = Math.Max(quad.UpperLeft.Y, quad.UpperRight.Y) - value.Y;
                 double textWidth = value.OverlayFont is null
-                    ? value.OverlayText.Length * value.OverlayFontSize * 0.5
+                    ? PdfWinAnsiText.Width("Helvetica", PdfWinAnsiText.Encode(value.OverlayText))
+                        * value.OverlayFontSize
                     : TextWidth(value.OverlayText, value.OverlayFont,
                         value.OverlayFontSize);
                 double textX = value.OverlayAlignment switch
@@ -3107,10 +3908,11 @@ public sealed class PdfIncrementalAnnotationEditor
                     (top - bottom - value.OverlayFontSize) / 2);
                 WriteAscii(output,
                     $"BT\n{NameToken(fontResource!)} {Format(value.OverlayFontSize)} Tf\n" +
-                    $"1 1 1 rg\n1 0 0 1 {Format(textX)} {Format(textY)} Tm\n");
+                    $"{OverlayInk(value.FillColor)} rg\n1 0 0 1 {Format(textX)} {Format(textY)} Tm\n");
                 if (value.OverlayFont is null)
                 {
-                    output.Write(PdfObjectWriter.Write(Latin1String(value.OverlayText)));
+                    output.Write(PdfObjectWriter.Write(new PdfString(
+                        PdfWinAnsiText.Encode(value.OverlayText), PdfStringForm.Literal)));
                     output.Write(" Tj\n"u8);
                 }
                 else
@@ -3433,8 +4235,10 @@ public sealed class PdfIncrementalAnnotationEditor
         Stream output, string value, TrueTypeFont font, EmbeddedFontUsage usage)
     {
         output.WriteByte((byte)'<');
-        foreach (FontGlyphMapping mapping in font.MapText(value))
-            WriteAscii(output, usage.AddMapping(mapping.Glyph, mapping.UnicodeSequence)
+        foreach (FontGlyphMapping mapping in font.MapVisualText(value))
+            WriteAscii(output, (mapping.Mirrored
+                    ? usage.AddSubstituteMapping(mapping.Glyph, mapping.UnicodeSequence)
+                    : usage.AddMapping(mapping.Glyph, mapping.UnicodeSequence))
                 .ToString("X4", CultureInfo.InvariantCulture));
         output.Write("> Tj\n"u8);
     }
@@ -3498,15 +4302,13 @@ public sealed class PdfIncrementalAnnotationEditor
             throw new ArgumentException(
                 $"The attachment '{fileName}' has not been embedded.", nameof(fileName));
 
+        // A tree can repeat a key (#455: iLovePDF writes three "Content Credentials"). Only a repeat of
+        // the name asked for is refused, since it cannot say which file the annotation shows.
         PdfIndirectReference? match = null;
-        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (PdfNameTreeEntry entry in PdfNameTree.Read(_document, filesValue))
+        foreach (PdfNameTreeEntry entry in PdfNameTree.Read(_document, filesValue, allowDuplicateKeys: true))
         {
             string key = PdfUnicodeEncoding.DecodeTextString(
                 entry.Key.Bytes.Span, "An embedded-file name");
-            if (!keys.Add(key))
-                throw new InvalidOperationException(
-                    "The embedded-files name tree contains duplicate file names.");
             ResolvedValue resolved = ResolveWithIdentity(entry.Value,
                 $"The embedded-file specification for '{key}'");
             PdfDictionary specification = resolved.Value as PdfDictionary
@@ -3522,7 +4324,8 @@ public sealed class PdfIncrementalAnnotationEditor
                 throw new InvalidOperationException(
                     $"The embedded-file specification for '{key}' has an invalid /Type value.");
             if (string.Equals(key, fileName, StringComparison.OrdinalIgnoreCase))
-                match = reference;
+                match = match is null ? reference : throw new InvalidOperationException(
+                    "The embedded-files name tree contains duplicate file names.");
         }
         return match ?? throw new ArgumentException(
             $"The attachment '{fileName}' has not been embedded.", nameof(fileName));
@@ -3547,11 +4350,16 @@ public sealed class PdfIncrementalAnnotationEditor
         PdfVersion required = _annotations.Any(annotation =>
             annotation is PendingRedaction)
                 ? PdfVersion.Pdf17
+                : _annotations.Any(annotation => annotation is
+                    PendingLine { Measurement: not null }
+                    or PendingVertex { Measurement: not null })
+                    || _viewports.Values.Any(viewport => viewport.Measurement is not null)
+                ? new PdfVersion(1, 6)
                 : _annotations.Any(annotation =>
             annotation is PendingVertex or PendingCaret)
                 ? new PdfVersion(1, 5)
                 : _annotations.Any(annotation => annotation is
-                    PendingTextMarkup or PendingFreeText or PendingLine
+                    PendingTextMarkup or PendingFreeText or PendingTypedFreeText or PendingTypedStamp or PendingLine
                     or PendingShape or PendingInk)
                     ? new PdfVersion(1, 4)
                     : _annotations.OfType<PendingTextNote>().Any(note =>
@@ -3635,6 +4443,9 @@ public sealed class PdfIncrementalAnnotationEditor
         new([Number(x), Number(y), Number(x + width), Number(y + height)]);
     private static PdfArray ColorArray(PdfRgbColor color) =>
         new([Number(color.Red), Number(color.Green), Number(color.Blue)]);
+    // Overlay text is white on a dark fill and black on a light one.
+    private static string OverlayInk(PdfRgbColor fill) =>
+        0.2126 * fill.Red + 0.7152 * fill.Green + 0.0722 * fill.Blue < 0.5 ? "1 1 1" : "0 0 0";
     private static string ColorOperands(PdfRgbColor color) =>
         $"{Format(color.Red)} {Format(color.Green)} {Format(color.Blue)}";
     private static PdfObject Number(double value) => value == Math.Truncate(value)
@@ -3668,7 +4479,16 @@ public sealed class PdfIncrementalAnnotationEditor
         PdfTextMarkupType Type, int PageIndex, double X, double Y, double Width, double Height,
         IReadOnlyList<PdfTextQuad> Quads, string? Contents,
         PdfRgbColor Color, double Opacity,
-        PdfAnnotationMetadata? Metadata) : PendingAnnotation(PageIndex);
+        PdfAnnotationMetadata? Metadata, string? Name,
+        string? InReplyTo) : PendingAnnotation(PageIndex);
+    private sealed record PendingTypedStamp(
+        int PageIndex, double X, double Y, double Width, double Height,
+        PdfFormXObject Appearance, string? Contents, PdfAnnotationMetadata? Metadata)
+        : PendingAnnotation(PageIndex);
+    private sealed record PendingTypedFreeText(
+        int PageIndex, double X, double Y, double Width, double Height,
+        string Contents, PdfFormXObject Appearance, PdfAnnotationMetadata? Metadata)
+        : PendingAnnotation(PageIndex);
     private sealed record PendingFreeText(
         int PageIndex, double X, double Y, double Width, double Height, string Contents,
         TrueTypeFont Font, double FontSize, PdfRgbColor TextColor, PdfRgbColor? FillColor,
@@ -3683,20 +4503,27 @@ public sealed class PdfIncrementalAnnotationEditor
         PdfAnnotationMetadata? Metadata,
         IReadOnlyList<double>? DashPattern,
         PdfLineEndingStyle StartEnding, PdfLineEndingStyle EndEnding,
-        PdfRgbColor? InteriorColor, PdfLineAnnotationIntent? Intent)
+        PdfRgbColor? InteriorColor, PdfLineAnnotationIntent? Intent,
+        PdfMeasurementProfile? Measurement, double LeaderLineLength,
+        double LeaderLineExtension, PdfMeasurementCaption? Caption)
         : PendingAnnotation(PageIndex);
     private sealed record PendingShape(
         PendingShapeType Type, int PageIndex, double X, double Y, double Width, double Height,
         PdfRgbColor StrokeColor, PdfRgbColor? FillColor, double LineWidth, double Opacity,
         string? Contents, PdfAnnotationMetadata? Metadata,
-        IReadOnlyList<double>? DashPattern) : PendingAnnotation(PageIndex);
+        IReadOnlyList<double>? DashPattern, string? Name,
+        string? InReplyTo) : PendingAnnotation(PageIndex);
     private sealed record PendingVertex(
         int PageIndex, IReadOnlyList<PdfPoint> Vertices, bool Closed,
         PdfRgbColor Color, PdfRgbColor? FillColor, double LineWidth,
         double Opacity, string? Contents, PdfLineEndingStyle StartEnding,
         PdfLineEndingStyle EndEnding, IReadOnlyList<double>? DashPattern,
         PdfRgbColor? InteriorColor, PdfAnnotationMetadata? Metadata,
-        PdfVertexAnnotationIntent? Intent) : PendingAnnotation(PageIndex);
+        PdfVertexAnnotationIntent? Intent, PdfMeasurementProfile? Measurement,
+        PdfMeasurementCaption? Caption, IReadOnlyList<PdfPoint>? Arc = null)
+        : PendingAnnotation(PageIndex);
+    private sealed record PendingViewport(
+        PdfMeasurementProfile? Measurement, PdfContentBounds? Area);
     private sealed record PendingInk(
         int PageIndex, IReadOnlyList<IReadOnlyList<PdfPoint>> Strokes, PdfRgbColor Color,
         double LineWidth, double Opacity, string? Contents,
@@ -3742,7 +4569,13 @@ public sealed class PdfIncrementalAnnotationEditor
         int PageIndex, string Name, PdfIndirectReference Reference,
         PdfDictionary Dictionary, bool UpdateContents, string? Contents,
         bool UpdateMetadata, PdfAnnotationMetadata? Metadata,
-        bool StripLinkAppearance);
+        bool StripLinkAppearance, bool UpdateLinkTarget = false,
+        PendingLinkTarget? LinkTarget = null, string? LinkName = null,
+        (int PageIndex, PdfDestination Destination)? PageTarget = null,
+        bool UpdateFileAttachmentIcon = false,
+        PdfFileAttachmentIcon FileAttachmentIcon = PdfFileAttachmentIcon.Paperclip,
+        bool UpdateFileAttachment = false,
+        PdfIndirectReference? FileSpecification = null);
     private sealed record EditorFontBinding(
         PdfName Resource, PdfIndirectReference Type0Reference, EmbeddedFontUsage Usage);
     private sealed record ResolvedValue(

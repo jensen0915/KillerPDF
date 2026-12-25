@@ -1,165 +1,303 @@
-# The KillerPDF.Engine
+# KillerPDF.Engine
 
-The KillerPDF.Engine is an independent, UI-free .NET library for reading, validating, authoring, structurally editing, signing, encrypting, and writing PDF files. It gives KillerPDF a modern PDF 2.0, PDF/A, and PDF/UA foundation while exposing a public API designed for use in other applications.
+KillerPDF.Engine is a .NET library for reading, rendering, creating, editing, redacting, signing and validating PDF files. It's the engine behind [KillerPDF](https://killerpdf.net), and it has no UI dependencies, so you can drop it into a web service, a console tool or your own desktop app.
 
-“The KillerPDF.Engine” is the formal display name. Ordinary prose may use “KillerPDF.Engine” or “the engine” when it reads more naturally. The assembly, package identifier, and C# namespaces use `KillerPdf.Engine`.
+It's written from scratch in C#, with no wrapper around a native PDF library. It also opens EPUB and DjVu files, does OCR, and exports to Word, Excel, PowerPoint, HTML and Markdown.
 
-## Five-minute start
+## Why KillerPDF.Engine
 
-The KillerPDF.Engine targets .NET 10. [Get KillerPdf.Engine from NuGet.org](https://www.nuget.org/packages/KillerPdf.Engine), or install it with:
+Most free .NET PDF libraries do one job. PdfPig reads text, and its renderer is a separate add-on that's still early. QuestPDF and PDFsharp create documents but don't render them. PDFtoImage and Docnet render through Google's native PDFium code. If you need to read, render, edit and sign the same file, you usually end up stitching several of them together.
+
+The libraries that do everything either cost money or come with strings attached. iText is AGPL unless you buy a commercial license, and its redaction add-on, pdfSweep, is licensed separately. QuestPDF's current releases are source-available and free only for companies under $1M in annual revenue. Aspose and Syncfusion are commercial products.
+
+KillerPDF.Engine does all of it in one package under the Mozilla Public License 2.0. You can use it for free in commercial and closed-source software. The only condition is that if you distribute changes to the engine's own files, you share those changes.
+
+It also does a few things the others don't:
+
+- **Real redaction.** It removes the text, images and drawings under the box, then reads the file back to check that nothing survived. It doesn't just paint a black rectangle over text that's still there.
+- **Built-in OCR.** It runs its own recognition models, so there's no Tesseract install and no cloud service.
+- **Safe with hostile files.** Parsing has hard limits, so a damaged or malicious file stops with a clear diagnostic instead of hanging your app or being silently rewritten.
+- **Edits that keep the original.** Incremental saves leave the original bytes untouched, which keeps existing signatures verifiable.
+- **Current standards.** It supports PDF 2.0, PDF/A-4 and PDF/UA-2 out of the box.
+- **Proven in a real app.** KillerPDF uses it for every page it opens, renders, edits and saves.
+
+## Features
+
+**Reading**
+
+- Parses the whole file format, including classic and compressed cross-reference tables, object streams and incremental revisions
+- Text with word, line and letter positions, font details and image placements, including nested forms and inline images
+- Table and layout extraction, and search across page text, annotations and form values
+
+**Rendering**
+
+- Renders pages to BGRA pixels with clipping, both fill rules, transparency, forms, images, annotations and form fields
+- Float32 rendering, ICC color management, monitor profiles and a bundled CMYK profile
+- Printer proofing with all four rendering intents, black-point compensation, paper simulation and gamut warnings
+- Color separations
+
+**Creating**
+
+- PDF 2.0 documents with text, standard and embedded TrueType fonts, images, color spaces, shadings, patterns and transparency
+- Bookmarks, named destinations, links, page labels, transitions, viewer preferences, layers and attachments
+- Tagged PDF, PDF/UA-2, PDF/A-4, PDF/A-4e and PDF/A-4f
+
+**Editing**
+
+- Incremental updates that keep the original bytes, or clean deterministic rewrites
+- Insert, import, remove, reorder, rotate, crop and resize pages, and set page boxes and labels
+- Edit and move paragraphs and lines of text in place
+- Move, resize, delete and extract placed images, and select and extract pixels from a rendered page
+- Headers, footers, Bates numbering, n-up and booklet imposition, measurements, macros and structural comparison
+
+**Annotations and forms**
+
+- Notes, replies, popups, text markup, shapes, stamps, free text and file attachments
+- AcroForm text fields, check boxes, radio buttons, choice lists, buttons and signature fields
+- Field detection, data merge, and flattening of forms and annotations
+- FDF and XFDF import and export
+- XFA inspection, editing, calculation, validation and conversion to AcroForm
+
+**Security**
+
+- Content-level redaction with sensitive-data search and a read-back check
+- RC4, AES-128, AES-256 and AES-GCM passwords, certificate encryption and crypt filters
+- Detached CMS signatures, certification, field locks, seed values and RFC 3161 timestamps
+- Signature verification with trust and revocation checks, PAdES evidence and signed-revision analysis
+
+**Conversion and checks**
+
+- OCR with its own recognition models, with results in PDF coordinates
+- Export to plain text, HTML, Markdown, JSON, Word, Excel, PowerPoint and EPUB, with a report of anything that couldn't carry over
+- EPUB and DjVu reading, rendering, text, outlines and conversion to PDF
+- Preflight, accessibility and print-production reports with previewed fixes
+- Repair plans, lossless optimization and recovery of damaged files
+
+## Install
+
+The engine targets .NET 10.
 
 ```powershell
 dotnet add package KillerPdf.Engine
 ```
 
-When working directly from a KillerPDF repository checkout, use a project reference instead:
+JPEG 2000 images are decoded with OpenJPEG 2.5.4, which the package bundles for Windows x64, Linux x64, macOS x64 and macOS ARM64. On Windows it needs the Microsoft Visual C++ runtime.
 
-```xml
-<ProjectReference Include="path\to\KillerPDF\engine\KillerPdf.Engine\KillerPdf.Engine.csproj" />
-```
-
-Create a PDF 2.0 document:
+## Quick start
 
 ```csharp
 using KillerPdf.Engine.Authoring;
 
+var content = new PdfContentStreamBuilder()
+    .BeginText()
+    .SetFont(PdfStandardFont.HelveticaBold, 20)
+    .MoveText(72, 712)
+    .ShowLatin1Text("Hello from KillerPDF.Engine")
+    .EndText();
+
 byte[] pdf = new PdfDocumentBuilder()
-    .SetMetadata(new PdfDocumentMetadata
-    {
-        Title = "Hello from The KillerPDF.Engine",
-        Author = "Example application",
-        Language = "en-US"
-    })
-    .AddBlankPage(612, 792)
+    .SetMetadata(new PdfDocumentMetadata { Title = "Hello", Language = "en-US" })
+    .AddPage(612, 792, content)
     .Build();
 
 File.WriteAllBytes("hello.pdf", pdf);
 ```
 
-Open and deterministically rewrite an existing document:
+## Read text
+
+Every page gives you its words, lines and letters, with positions in PDF points. Page numbers start at zero.
 
 ```csharp
 using KillerPdf.Engine.Documents;
-using KillerPdf.Engine.Writing;
 
-byte[] source = File.ReadAllBytes("input.pdf");
-PdfDocument document = PdfDocument.Open(source);
-byte[] rewritten = PdfDocumentWriter.Write(document);
+PdfDocument document = PdfDocument.Open(File.ReadAllBytes("input.pdf"));
+var reader = new PdfPageContentReader(document);
 
-File.WriteAllBytes("output.pdf", rewritten);
+for (int i = 0; i < reader.PageCount; i++)
+    foreach (PdfExtractedWord word in reader.Read(i).Words)
+        Console.WriteLine($"{word.Text}: {word.BoundingBox}");
 ```
 
-## Major capabilities
+Password-protected files open with `PdfDocument.Open(bytes, password)`.
 
-### Read and understand real PDF files
+## Render pages
 
-The KillerPDF.Engine parses the PDF file itself, including headers, tokens, objects, streams, classic cross-reference tables, cross-reference streams, object streams, trailers, incremental revisions, page trees, name trees, and number trees. Objects are resolved lazily, malformed structures are bounded, and diagnostics retain useful file offsets.
+The renderer draws a page to BGRA pixels, including annotations and form fields if you want them.
 
-### Preserve or deliberately rewrite
+```csharp
+using KillerPdf.Engine.Rendering;
 
-Existing files can be changed through byte-preserving incremental updates or rewritten deterministically. Incremental editing retains the original byte prefix, which is essential for signatures, auditability, and preservation-sensitive workflows. Deterministic rewrites make output reproducible and regression testing practical.
-
-Application save pipelines can also repair harmless serialization artifacts without rebuilding a document. The save sanitizer removes empty outline roots and invalid direct crop boxes through one bounded incremental revision while preserving valid files byte for byte.
-
-### Author complete documents
-
-The authoring model covers pages, content streams, graphics state, paths, text, fonts, images, color spaces, shadings, tiling patterns, transparency, resources, metadata, navigation, optional content, attachments, and viewer behavior. The API uses typed PDF concepts instead of exposing raw application state.
-
-KillerPDF itself now uses those typed content APIs for its complete annotation and stamp burn-in pipeline. Text boxes, highlights, redactions, freehand ink, filled shapes, signatures, placed images, page numbers, and watermarks are written as isolated page overlays with rotation-aware placement and self-contained resources.
-
-### Edit document structure
-
-Pages can be inserted, imported, removed, reordered, rotated, cropped, resized, trimmed, and assigned page boxes, labels, transitions, thumbnails, annotations, form widgets, and structure relationships. Object graphs and dependent resources are imported with collision handling rather than copied as isolated dictionaries.
-
-### Build and edit interactive PDFs
-
-The KillerPDF.Engine supports bookmarks, destinations, links, attachments, visual and editorial annotations, replies, popups, redactions, optional-content groups, and AcroForm fields. Its bookmark reader exposes the complete hierarchy with decoded titles, stable object identity, presentation state, and resolved local or named destinations without leaking parser objects. Its native link reader exposes normalized page geometry, annotation indices, decoded URI actions, and resolved direct or named page targets. Its form-widget reader exposes inherited hierarchical field state, interactive values and options, button states, crop-aware geometry, and rotation. Text fields, checkboxes, radio buttons, combo boxes, list boxes, push buttons, and signature fields have typed authoring and incremental-editing APIs.
-
-### Handle standards and accessibility
-
-The engine includes PDF/A-4, PDF/A-4e, PDF/A-4f, tagged PDF, and PDF/UA-2 authoring safeguards. Structure trees, parent trees, semantic roles, alternate descriptions, output intents, embedded fonts, metadata, annotations, forms, and associated files are validated as coordinated document features.
-
-### Protect and sign documents
-
-Password security covers RC4, AES-128, AES-256, crypt filters, permission flags, authenticated imports, incremental updates, and rewrites. Digital-signature support includes detached CMS signing, signature fields, certification permissions, field locks, seed constraints, timestamp attributes, signature discovery, cryptographic verification, and signed-revision analysis.
-
-### Validate before trusting output
-
-Structural diagnostics, bounded parsing, explicit implementation limits, round-trip validation, and fail-closed graph imports prevent ambiguous or unsafe input from being silently rewritten. Generated conformance fixtures are checked with independent tools rather than accepted because the header contains a particular version number.
-
-## Capability summary
-
-- PDF syntax, objects, streams, classic cross-reference tables, cross-reference streams, object streams, trailers, and incremental revisions
-- Deterministic full rewrites and byte-preserving incremental updates
-- PDF 2.0 document authoring with pages, content streams, graphics state, fonts, images, color spaces, shadings, patterns, transparency, and resources
-- Navigation, bookmarks, named destinations, page labels, viewer preferences, transitions, optional content, and attachments
-- Visual annotations, text markup, links, replies, popups, redactions, file attachments, and annotation editing
-- AcroForm creation and editing for text fields, checkboxes, radio buttons, choice fields, push buttons, and signature fields
-- Tagged PDF and PDF/UA-2 structure authoring and editing
-- PDF/A-4, PDF/A-4e, and PDF/A-4f authoring safeguards
-- RC4, AES-128, and AES-256 password security, crypt filters, authenticated imports, incremental updates, and rewrites
-- Detached CMS signatures, certification permissions, field locks, seed constraints, signature discovery, cryptographic verification, and signed-revision analysis
-- Structural diagnostics, bounded parsing, implementation limits, round-trip validation, and fail-closed import validation
-
-## What it does not do
-
-The KillerPDF.Engine is a document engine, not a renderer or desktop framework. It does not render pages, provide UI controls, or perform text extraction. KillerPDF uses PDFium for rendering and PdfPig for text extraction outside this library.
-
-## Repository layout
-
-```text
-engine/
-  KillerPdf.Engine/          Reusable library
-  KillerPdf.Engine.Tests/    Unit and regression tests
-  KillerPdf.Engine.Corpus/   Corpus gates and standards smoke generators
-  docs/                      Architecture records
-  CHANGELOG.md               Engine-only release history
-  README.md                  This developer entry point
+var renderer = new PdfPageRenderer(document);
+var options = new PdfRenderOptions(1024, 768, includeAnnotations: true, includeFormFields: true);
+PdfRenderedPage page = renderer.Render(0, options, CancellationToken.None);
+// page.Width, page.Height and page.Pixels
 ```
 
-The KillerPDF.Engine remains in the KillerPDF monorepo so library changes, application integration, tests, and corpus gates can evolve atomically. Its dependency boundary is deliberately independent: the library does not reference WPF, KillerPDF application code, PDFium, PdfPig, PdfSharpCore, or PDFsharp.
+It supports ICC color management, monitor profiles and printer proofing.
 
-## Build and test
+## Create documents
 
-From the repository root:
+`PdfDocumentBuilder` builds new PDF 2.0 files. It covers pages, text, embedded TrueType fonts, images, shapes, bookmarks, links, form fields, attachments and tagged structure.
 
-```powershell
-dotnet build engine\KillerPdf.Engine\KillerPdf.Engine.csproj -c Release
-dotnet test engine\KillerPdf.Engine.Tests\KillerPdf.Engine.Tests.csproj -c Release
+```csharp
+using KillerPdf.Engine.Fonts;
+
+TrueTypeFont font = TrueTypeFont.Load(File.ReadAllBytes("fonts/Example.ttf"));
+var content = new PdfContentStreamBuilder()
+    .BeginText()
+    .SetFont(font, 18)
+    .MoveText(72, 720)
+    .ShowUnicodeText("Temperature: 23 °C")
+    .EndText();
+
+byte[] pdf = new PdfDocumentBuilder().AddPage(612, 792, content).Build();
 ```
 
-The project treats compiler warnings as errors and generates XML API documentation during normal builds.
+## Edit pages
 
-## Release validation
+`PdfIncrementalPageEditor` moves, rotates, removes and imports pages. It saves as an incremental update, so the original bytes stay intact.
 
-The release gate includes:
+```csharp
+using KillerPdf.Engine.Editing;
 
-- 1,436 engine tests
-- A strict Release build with zero warnings
-- A 2,907-file incremental structural corpus gate
-- A 2,907-file selected-page import corpus gate with zero unexpected failures
-- qpdf structural validation and veraPDF PDF/A-4 and PDF/UA-2 smoke validation for generated fixtures
-- OpenSSL verification for real detached CMS signature fixtures
+byte[] edited = new PdfIncrementalPageEditor(document)
+    .MovePage(0, 2)
+    .RotateClockwise(2)
+    .AddImportedPage(otherDocument, 0)
+    .Build();
+```
 
-Corpus files are intentionally malformed or nonconforming in many cases. A refusal is expected when the source is structurally unsafe, credential-protected, or depends on unsupported global state. The gate distinguishes those intentional boundaries from unexpected engine failures.
+You can also add text or drawings on top of an existing page with `AppendPageContent`.
 
-## Design principles
+## Bookmarks and links
 
-- Preserve existing bytes when an operation can be represented as an incremental revision.
-- Fail closed when required structure cannot be interpreted or preserved safely.
-- Emit deterministic output so regressions are reproducible.
-- Enforce explicit implementation limits before allocating or serializing unbounded structures.
-- Keep public APIs typed and reusable instead of exposing KillerPDF application state.
-- Treat conformance as validator-backed behavior, not a label inferred from the PDF header.
+```csharp
+byte[] pdf = new PdfDocumentBuilder()
+    .AddBlankPage().AddBlankPage()
+    .AddBookmark("Overview", 0)
+    .AddPageLink(0, 36, 700, 120, 24, 1, destination: PdfDestination.FitPage())
+    .AddUriLink(0, 36, 660, 120, 24, "https://example.com/")
+    .Build();
+```
 
-The original architecture decision is recorded in [ADR-001](https://github.com/SteveTheKiller/KillerPDF/blob/main/engine/docs/architecture/ADR-001-pdf-engine-boundary.md).
+`PdfBookmarkReader` and `PdfLinkReader` read them back from existing files.
 
-## KillerPDF integration
+## Comments and annotations
 
-KillerPDF directly references The KillerPDF.Engine as its document parser, writer, and editing library. The Windows application no longer references or vendors PdfSharpCore; PDFium remains responsible for rendering and PdfPig for text extraction.
+```csharp
+byte[] reviewed = new PdfIncrementalAnnotationEditor(document)
+    .AddTextNote(0, 72, 680, "Check the heading", name: "heading-review")
+    .AddTextNote(0, 100, 680, "Fixed", name: "reply", inReplyTo: "heading-review")
+    .Build();
+```
 
-See [The KillerPDF.Engine changelog](https://github.com/SteveTheKiller/KillerPDF/blob/main/engine/CHANGELOG.md) for detailed capability history.
+`PdfCommentReader` lists every comment in a file, and `PdfCommentEditor` changes or removes them.
+
+## Forms
+
+The engine reads and fills AcroForm fields, imports and exports FDF and XFDF, and flattens forms. XFA forms can be inspected, edited and converted to AcroForm.
+
+```csharp
+PdfFormDataSet values = PdfFormDataExporter.Export(document, includeAnnotations: false);
+byte[] xfdf = PdfXfdfFormData.Write(values);
+```
+
+## Redaction
+
+Redaction actually removes the covered text, images and drawings from the file instead of just painting a black box over them. Then it reads the result back to make sure nothing survived.
+
+```csharp
+PdfRedactionReview review = PdfRedactionSearch.Find(pages, new PdfRedactionSearchOptions
+{
+    Kind = PdfRedactionSearchKind.RegularExpression,
+    Query = @"\bACCT-\d{6}\b",
+    ReasonCode = "ACCOUNT"
+}, cancellationToken);
+```
+
+You review the matches, then `PdfContentRedaction.Apply` removes them.
+
+## Passwords and encryption
+
+The engine supports RC4, AES-128, AES-256 and AES-GCM passwords, as well as certificate encryption.
+
+```csharp
+using KillerPdf.Engine.Security;
+
+byte[] pdf = new PdfDocumentBuilder()
+    .SetPasswordEncryption(new PdfPasswordEncryptionOptions
+    {
+        UserPassword = "open-me",
+        OwnerPassword = "owner",
+        AllowContentCopying = false
+    })
+    .AddBlankPage(612, 792)
+    .Build();
+```
+
+## Digital signatures
+
+You supply the CMS signature, from a certificate, a smart card or a cloud key, and the engine places it in the file.
+
+```csharp
+using System.Security.Cryptography.Pkcs;
+using KillerPdf.Engine.Signing;
+
+byte[] signed = PdfDetachedSignatureWriter.Sign(document, data =>
+{
+    var cms = new SignedCms(new ContentInfo(data.ToArray()), detached: true);
+    cms.ComputeSignature(new CmsSigner(certificate));
+    return cms.Encode();
+}, new PdfSignatureOptions { Reason = "Approved" });
+```
+
+`PdfSignatureInspection.Inspect` checks existing signatures for integrity, trust, revocation and later changes. It also supports timestamps, certification and field locks.
+
+## OCR
+
+The engine has its own OCR. It needs no Tesseract install, and its results come back in PDF coordinates so you can make scanned pages searchable.
+
+```csharp
+PdfOcrRecognitionModelFiles.TryCreateCatalog(modelDirectory, "eng", out var models);
+var recognizer = new PdfOcrPageRecognizer(document, models!);
+PdfOcrPageRecognition result = recognizer.Recognize(0,
+    new PdfRenderOptions(2550, 3300), new PdfOcrOptions(["eng"]), cancellationToken);
+```
+
+## Export
+
+```csharp
+string markdown = PdfStructuredExport.ToMarkdown(document);
+string html = PdfStructuredExport.ToHtml(document);
+byte[] docx = PdfStructuredExport.ToDocx(document);
+```
+
+The engine also exports plain text, JSON, Excel and PowerPoint, and every export can report what it couldn't carry over. Tables can be pulled out on their own with `PdfTableExtractor`.
+
+## Accessibility and standards
+
+The engine creates tagged PDF and supports PDF/A-4 and PDF/UA-2. `PdfAccessibilityInspector` checks an existing file, and `PdfPreflightRunner` runs preflight profiles with previewed corrections.
+
+## Repair and optimize
+
+`PdfOptimizer` builds a plan that shows exactly what it will compress or remove before you apply it. Damaged files with broken cross-references, page trees or streams can be recovered.
+
+## EPUB and DjVu
+
+```csharp
+using KillerPdf.Engine.Formats.Djvu;
+
+byte[] pdf = DjvuDocument.Open(File.ReadAllBytes("scan.djvu")).ConvertToPdf();
+```
+
+EPUB works the same way through `EpubDocument`. Both formats can also be rendered and read directly without converting.
+
+## Documentation
+
+- Engine documentation: https://killerpdf.net/engine/
+- Changelog: https://github.com/SteveTheKiller/KillerPDF/blob/main/engine/CHANGELOG.md
+- Source: https://github.com/SteveTheKiller/KillerPDF
 
 ## License
 
-The KillerPDF.Engine is licensed under GPLv3 as part of the KillerPDF repository. See the repository [LICENSE](https://github.com/SteveTheKiller/KillerPDF/blob/main/LICENSE).
+KillerPDF.Engine is licensed under the [Mozilla Public License 2.0](https://github.com/SteveTheKiller/KillerPDF/blob/main/engine/LICENSE). Bundled font metrics and character maps keep their original licenses, which are listed in [THIRD-PARTY-NOTICES.txt](https://github.com/SteveTheKiller/KillerPDF/blob/main/engine/THIRD-PARTY-NOTICES.txt).

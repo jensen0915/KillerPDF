@@ -7,6 +7,7 @@ using KillerPdf.Engine.CrossReference;
 using KillerPdf.Engine.Documents;
 using KillerPdf.Engine.Editing;
 using KillerPdf.Engine.Objects;
+using KillerPdf.Engine.Parsing;
 using KillerPdf.Engine.Writing;
 using KillerPdf.Engine.Security;
 using KillerPdf.Engine.Filters;
@@ -510,6 +511,115 @@ public sealed class PdfIncrementalPageEditorTests
             imported, importedContents[0]).EncodedData.ToArray());
         Assert.Equal("after\n"u8.ToArray(), ResolveStream(
             imported, importedContents[1]).EncodedData.ToArray());
+    }
+
+    [Fact]
+    public void Build_RewritesSelectedInstructionsAndPreservesUnknownOperators()
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddPage(200, 300, "1 2 KeepOp\n3 4 RemoveOp\n"u8.ToArray()).Build());
+        IReadOnlyList<PdfContentInstruction> instructions =
+            new PdfPageContentReader(source).ReadInstructions(0);
+
+        PdfDocument rewritten = PdfDocument.Open(new PdfIncrementalPageEditor(source)
+            .SetPageContent(0, instructions.Where(item => item.Operator != "RemoveOp"))
+            .Build());
+        IReadOnlyList<PdfContentInstruction> reopened =
+            new PdfPageContentReader(rewritten).ReadInstructions(0);
+
+        PdfContentInstruction kept = Assert.Single(reopened);
+        Assert.Equal("KeepOp", kept.Operator);
+        Assert.Equal([1L, 2L], kept.Operands.Cast<PdfInteger>().Select(value => value.Value));
+    }
+
+    [Fact]
+    public void Build_PrunesResourcesUnusedByRewrittenPageContent()
+    {
+        var content = new PdfContentStreamBuilder()
+            .BeginText()
+            .SetFont(PdfStandardFont.Helvetica, 12)
+            .ShowLatin1Text("Remove")
+            .SetFont(PdfStandardFont.Courier, 12)
+            .ShowLatin1Text("Keep")
+            .EndText();
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddPage(200, 300, content).Build());
+        IReadOnlyList<PdfContentInstruction> instructions =
+            new PdfPageContentReader(source).ReadInstructions(0);
+        PdfName keptFont = Assert.IsType<PdfName>(instructions
+            .Where(item => item.Operator == "Tf").Last().Operands[0]);
+        int keptFontIndex = instructions.ToList().FindIndex(item =>
+            item.Operator == "Tf" && Equals(item.Operands[0], keptFont));
+        IReadOnlyList<PdfContentInstruction> rewritten =
+        [
+            instructions[0],
+            .. instructions.Skip(keptFontIndex)
+        ];
+
+        PdfDocument result = PdfDocument.Open(new PdfIncrementalPageEditor(source)
+            .SetPageContentAndPruneResources(0, rewritten)
+            .Build());
+        PdfDictionary page = FlatPages(result).Pages[0];
+        PdfDictionary resources = ResolveDictionary(result, page[Name("Resources")]);
+        PdfDictionary fonts = ResolveDictionary(result, resources[Name("Font")]);
+
+        Assert.Equal(keptFont, Assert.Single(fonts).Key);
+        Assert.Equal("Keep", Assert.Single(
+            new PdfPageContentReader(result).Read(0).TextRuns).Text);
+        Assert.Throws<NotSupportedException>(() => new PdfIncrementalPageEditor(source)
+            .SetPageContentAndPruneResources(0,
+                [new PdfContentInstruction("FutureOp", 0, [])]));
+    }
+
+    // Pruning with the page's own instructions leaves its content alone, so a tagged document, which
+    // refuses any content update without matching structure changes, can still be pruned.
+    [Fact]
+    public void PrunePageResources_DropsUnusedResourcesFromATaggedPageAndLeavesItsContent()
+    {
+        var content = new PdfContentStreamBuilder()
+            .BeginMarkedContent(PdfStructureType.Figure, 0)
+            .Rectangle(10, 10, 20, 20).Fill()
+            .EndMarkedContent();
+        PdfDocument tagged = PdfDocument.Open(new PdfDocumentBuilder()
+            .SetMetadata(new PdfDocumentMetadata { Title = "Tagged", Language = "en-US" })
+            .EnablePdfUa2Conformance()
+            .AddPage(200, 200, content)
+            .AddStructureContainer(PdfStructureType.Document)
+            .AddStructureElement(PdfStructureType.Figure, 0, 0, 1, alternateDescription: "Text")
+            .Build());
+        (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(tagged);
+        PdfDictionary resources = pages[0].TryGetValue(Name("Resources"), out PdfObject? resourcesValue)
+            ? ResolveDictionary(tagged, resourcesValue) : new PdfDictionary([]);
+        PdfDictionary fonts = resources.TryGetValue(Name("Font"), out PdfObject? fontsValue)
+            ? ResolveDictionary(tagged, fontsValue) : new PdfDictionary([]);
+        var update = new PdfIncrementalUpdateBuilder(tagged);
+        PdfIndirectReference unused = update.AddObject(new PdfDictionary([
+            new(Name("Type"), Name("Font")), new(Name("Subtype"), Name("Type1")),
+            new(Name("BaseFont"), Name("Courier"))]));
+        var widened = new PdfDictionary(resources.Where(entry => !entry.Key.Equals(Name("Font")))
+            .Append(new(Name("Font"), new PdfDictionary(
+                fonts.Append(new KeyValuePair<PdfName, PdfObject>(Name("Unused"), unused))))));
+        update.ReplaceObject(references[0].ObjectNumber, new PdfDictionary(
+            pages[0].Where(entry => !entry.Key.Equals(Name("Resources")))
+                .Append(new(Name("Resources"), widened))));
+        PdfDocument withUnused = PdfDocument.Open(update.Build());
+        Assert.True(ResolveDictionary(withUnused, ResolveDictionary(withUnused,
+            FlatPages(withUnused).Pages[0][Name("Resources")])[Name("Font")]).ContainsKey(Name("Unused")));
+        IReadOnlyList<PdfContentInstruction> instructions =
+            new PdfPageContentReader(withUnused).ReadInstructions(0);
+
+        PdfDocument pruned = PdfDocument.Open(new PdfIncrementalPageEditor(withUnused)
+            .PrunePageResources(0, instructions).Build());
+
+        PdfDictionary page = FlatPages(pruned).Pages[0];
+        PdfDictionary prunedResources = ResolveDictionary(pruned, page[Name("Resources")]);
+        Assert.False(prunedResources.TryGetValue(Name("Font"), out PdfObject? prunedFonts)
+            && ResolveDictionary(pruned, prunedFonts).ContainsKey(Name("Unused")));
+        Assert.Equal(PdfObjectWriter.Write(FlatPages(withUnused).Pages[0][Name("Contents")]),
+            PdfObjectWriter.Write(page[Name("Contents")]));
+        Assert.Equal(PdfObjectWriter.Write(FlatPages(withUnused).Pages[0][Name("StructParents")]),
+            PdfObjectWriter.Write(page[Name("StructParents")]));
+        Assert.True(ResolveDictionary(pruned, pruned.Trailer[Name("Root")]).ContainsKey(Name("StructTreeRoot")));
     }
 
     [Fact]
@@ -2525,6 +2635,55 @@ public sealed class PdfIncrementalPageEditorTests
     }
 
     [Fact]
+    public void Build_ImportsRecursiveFormXObjectResourcesOnce()
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage(200, 300)
+            .Build());
+        (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(source);
+        var firstUpdate = new PdfIncrementalUpdateBuilder(source);
+        PdfIndirectReference formReference = firstUpdate.AddObject(new PdfStream(
+            new PdfDictionary([
+                new(Name("Type"), Name("XObject")),
+                new(Name("Subtype"), Name("Form")),
+                new(Name("BBox"), new PdfArray([
+                    new PdfInteger(0), new PdfInteger(0),
+                    new PdfInteger(10), new PdfInteger(10)
+                ]))
+            ]), []));
+        var pageResources = new PdfDictionary([
+            new(Name("XObject"), new PdfDictionary([new(Name("Form"), formReference)]))
+        ]);
+        firstUpdate.ReplaceObject(references[0].ObjectNumber, new PdfDictionary(pages[0]
+            .Where(entry => !entry.Key.Equals(Name("Resources")))
+            .Append(new KeyValuePair<PdfName, PdfObject>(Name("Resources"), pageResources))));
+        source = PdfDocument.Open(firstUpdate.Build());
+
+        var recursiveResources = new PdfDictionary([
+            new(Name("XObject"), new PdfDictionary([new(Name("Self"), formReference)]))
+        ]);
+        var secondUpdate = new PdfIncrementalUpdateBuilder(source);
+        secondUpdate.ReplaceObject(formReference.ObjectNumber, new PdfStream(
+            new PdfDictionary([
+                new(Name("Type"), Name("XObject")),
+                new(Name("Subtype"), Name("Form")),
+                new(Name("BBox"), new PdfArray([
+                    new PdfInteger(0), new PdfInteger(0),
+                    new PdfInteger(10), new PdfInteger(10)
+                ])),
+                new(Name("Resources"), recursiveResources)
+            ]), []));
+        source = PdfDocument.Open(secondUpdate.Build());
+
+        byte[] merged = new PdfIncrementalPageEditor(
+                PdfDocument.Open(new PdfDocumentBuilder().Build()))
+            .AddImportedPage(source, 0)
+            .Build();
+
+        Assert.Equal(1, new PdfIncrementalPageEditor(PdfDocument.Open(merged)).PageCount);
+    }
+
+    [Fact]
     public void Build_RejectsMistypedImportedPageResourceEntries()
     {
         PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
@@ -2582,55 +2741,6 @@ public sealed class PdfIncrementalPageEditorTests
 
         Assert.Contains("/Resources /XObject /Bad entry has no /Subtype value",
             error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Build_ImportsRecursiveFormXObjectResourcesOnce()
-    {
-        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
-            .AddBlankPage(200, 300)
-            .Build());
-        (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(source);
-        var firstUpdate = new PdfIncrementalUpdateBuilder(source);
-        PdfIndirectReference formReference = firstUpdate.AddObject(new PdfStream(
-            new PdfDictionary([
-                new(Name("Type"), Name("XObject")),
-                new(Name("Subtype"), Name("Form")),
-                new(Name("BBox"), new PdfArray([
-                    new PdfInteger(0), new PdfInteger(0),
-                    new PdfInteger(10), new PdfInteger(10)
-                ]))
-            ]), []));
-        var pageResources = new PdfDictionary([
-            new(Name("XObject"), new PdfDictionary([new(Name("Form"), formReference)]))
-        ]);
-        firstUpdate.ReplaceObject(references[0].ObjectNumber, new PdfDictionary(pages[0]
-            .Where(entry => !entry.Key.Equals(Name("Resources")))
-            .Append(new KeyValuePair<PdfName, PdfObject>(Name("Resources"), pageResources))));
-        source = PdfDocument.Open(firstUpdate.Build());
-
-        var recursiveResources = new PdfDictionary([
-            new(Name("XObject"), new PdfDictionary([new(Name("Self"), formReference)]))
-        ]);
-        var secondUpdate = new PdfIncrementalUpdateBuilder(source);
-        secondUpdate.ReplaceObject(formReference.ObjectNumber, new PdfStream(
-            new PdfDictionary([
-                new(Name("Type"), Name("XObject")),
-                new(Name("Subtype"), Name("Form")),
-                new(Name("BBox"), new PdfArray([
-                    new PdfInteger(0), new PdfInteger(0),
-                    new PdfInteger(10), new PdfInteger(10)
-                ])),
-                new(Name("Resources"), recursiveResources)
-            ]), []));
-        source = PdfDocument.Open(secondUpdate.Build());
-
-        byte[] merged = new PdfIncrementalPageEditor(
-                PdfDocument.Open(new PdfDocumentBuilder().Build()))
-            .AddImportedPage(source, 0)
-            .Build();
-
-        Assert.Equal(1, new PdfIncrementalPageEditor(PdfDocument.Open(merged)).PageCount);
     }
 
     [Fact]
@@ -3036,7 +3146,6 @@ public sealed class PdfIncrementalPageEditorTests
     }
 
     [Theory]
-    [InlineData(false, 9, "/SMask dimensions do not match the image")]
     [InlineData(true, 10, "/SMask has no /DeviceGray color space")]
     public void Build_RejectsMalformedImportedImageSoftMasks(
         bool omitColorSpace, int maskWidth, string expectedMessage)
@@ -3216,7 +3325,7 @@ public sealed class PdfIncrementalPageEditorTests
                     new(Name("BaseFont"), Name("Helvetica")),
                     new(Name("FirstChar"), new PdfInteger(32)),
                     new(Name("LastChar"), new PdfInteger(33)),
-                    new(Name("Widths"), new PdfArray([new PdfInteger(500)]))
+                    new(Name("Widths"), new PdfArray([new PdfInteger(500), Name("Wide")]))
                 ]))
             ]))
         ]);
@@ -3234,6 +3343,70 @@ public sealed class PdfIncrementalPageEditorTests
 
         Assert.Contains("has inconsistent /FirstChar, /LastChar, or /Widths values",
             error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("short-widths")]
+    [InlineData("long-widths")]
+    [InlineData("descriptor-without-optional-metrics")]
+    [InlineData("dangling-tounicode")]
+    public void Build_AcceptsCommonImportedFontDefectsThatRenderersTolerate(string defect)
+    {
+        // Producers routinely ship these, and every viewer, KillerPDF's included, still shows the page.
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage(200, 300)
+            .Build());
+        (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(source);
+        var font = new List<KeyValuePair<PdfName, PdfObject>>
+        {
+            new(Name("Type"), Name("Font")),
+            new(Name("Subtype"), Name("Type1")),
+            new(Name("BaseFont"), Name(defect == "descriptor-without-optional-metrics" ? "Example" : "Helvetica"))
+        };
+        switch (defect)
+        {
+            case "short-widths":
+            case "long-widths":
+                font.Add(new(Name("FirstChar"), new PdfInteger(32)));
+                font.Add(new(Name("LastChar"), new PdfInteger(34)));
+                font.Add(new(Name("Widths"), new PdfArray(defect == "short-widths"
+                    ? [new PdfInteger(278)]
+                    : [new PdfInteger(278), new PdfInteger(278), new PdfInteger(355), new PdfInteger(556)])));
+                break;
+            case "descriptor-without-optional-metrics":
+                // Symbol and dingbat fonts have no Latin capitals, so /CapHeight is legitimately absent.
+                font.Add(new(Name("FontDescriptor"), new PdfDictionary([
+                    new(Name("Type"), Name("FontDescriptor")),
+                    new(Name("FontName"), Name("Example")),
+                    new(Name("Flags"), new PdfInteger(4)),
+                    new(Name("FontBBox"), new PdfArray([new PdfInteger(0), new PdfInteger(-200),
+                        new PdfInteger(1000), new PdfInteger(800)])),
+                    new(Name("ItalicAngle"), new PdfInteger(0)),
+                    new(Name("Ascent"), new PdfInteger(800))
+                ])));
+                break;
+            case "dangling-tounicode":
+                font.Add(new(Name("ToUnicode"), new PdfIndirectReference(9999, 0)));
+                break;
+        }
+        var resources = new PdfDictionary([
+            new(Name("Font"), new PdfDictionary([new(Name("F1"), new PdfDictionary(font))]))
+        ]);
+        PdfDictionary page = new(pages[0]
+            .Where(entry => !entry.Key.Equals(Name("Resources")))
+            .Append(new KeyValuePair<PdfName, PdfObject>(Name("Resources"), resources)));
+        source = PdfDocument.Open(new PdfIncrementalUpdateBuilder(source)
+            .ReplaceObject(references[0].ObjectNumber, page)
+            .Build());
+
+        PdfDocument merged = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().Build()))
+                .AddImportedPage(source, 0)
+                .Build());
+
+        Assert.Single(PdfPageTree.Read(merged).Pages);
+        new KillerPdf.Engine.Rendering.PdfPageRenderer(merged)
+            .Render(0, new KillerPdf.Engine.Rendering.PdfRenderOptions(100, 150));
     }
 
     [Fact]
@@ -4514,9 +4687,23 @@ public sealed class PdfIncrementalPageEditorTests
         Assert.Contains("page /Metadata value has an invalid /Type value",
             metadataError.Message, StringComparison.Ordinal);
 
+        // ISO 32000-1 12.3.3 does not require /Subtype on a thumbnail, and real files omit it (#423).
+        PdfDocument untypedThumbnail = WithStream("Thumb", new PdfStream(
+            new PdfDictionary([
+                new(Name("Type"), Name("XObject")),
+                new(Name("Width"), new PdfInteger(1)),
+                new(Name("Height"), new PdfInteger(1)),
+                new(Name("ColorSpace"), Name("DeviceGray")),
+                new(Name("BitsPerComponent"), new PdfInteger(8))
+            ]), [0]));
+        Assert.Single(PdfPageTree.Read(PdfDocument.Open(new PdfIncrementalPageEditor(empty)
+            .AddImportedPage(untypedThumbnail, 0)
+            .Build())).Pages);
+
         PdfDocument invalidThumbnail = WithStream("Thumb", new PdfStream(
             new PdfDictionary([
                 new(Name("Type"), Name("XObject")),
+                new(Name("Subtype"), Name("Form")),
                 new(Name("Width"), new PdfInteger(10)),
                 new(Name("Height"), new PdfInteger(10))
             ]), []));
@@ -4797,7 +4984,6 @@ public sealed class PdfIncrementalPageEditorTests
     [InlineData("MalformedBacklink", "popup /Parent does not link back through /Popup")]
     [InlineData("DirectBacklink", "popup /Parent does not link back through /Popup")]
     [InlineData("ConflictingBacklink", "popup /Parent does not link back through /Popup")]
-    [InlineData("MissingParent", "popup annotation has no indirect /Parent dictionary")]
     [InlineData("NullParent", "popup annotation has no indirect /Parent dictionary")]
     [InlineData("UnregisteredParent", "popup /Parent is not registered on the imported page")]
     [InlineData("NonmarkupParent", "popup /Parent is not a markup annotation")]
@@ -4815,8 +5001,7 @@ public sealed class PdfIncrementalPageEditorTests
             new(Name("Subtype"), Name("Popup")),
             new(Name("Rect"), rectangle)
         ]);
-        if (scenario != "MissingParent")
-            popupEntries.Add(new(Name("Parent"), scenario == "NullParent" ? PdfNull.Instance : markup));
+        popupEntries.Add(new(Name("Parent"), scenario == "NullParent" ? PdfNull.Instance : markup));
         var popupDictionary = new PdfDictionary(popupEntries);
         update.SetObject(popup, popupDictionary);
         var markupEntries = new List<KeyValuePair<PdfName, PdfObject>>([
@@ -4897,40 +5082,100 @@ public sealed class PdfIncrementalPageEditorTests
     }
 
     [Fact]
-    public void Build_RejectsDuplicateImportedAnnotationNames()
+    public void Build_RenamesLaterDuplicateImportedNamesAndKeepsPopupLinks()
     {
         PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
             .AddBlankPage(200, 300)
             .Build());
         (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(source);
         var update = new PdfIncrementalUpdateBuilder(source);
-        PdfDictionary Annotation() => new([
-            new(Name("Type"), Name("Annot")),
-            new(Name("Subtype"), Name("Text")),
-            new(Name("Rect"), new PdfArray([
-                new PdfInteger(0), new PdfInteger(0),
-                new PdfInteger(10), new PdfInteger(10)
-            ])),
-            new(Name("P"), references[0]),
-            new(Name("NM"), new PdfString("duplicate"u8, PdfStringForm.Literal))
+        PdfArray Rect() => new([
+            new PdfInteger(0), new PdfInteger(0),
+            new PdfInteger(10), new PdfInteger(10)
         ]);
-        PdfIndirectReference first = update.AddObject(Annotation());
-        PdfIndirectReference second = update.AddObject(Annotation());
-        PdfDocument malformed = PdfDocument.Open(update
+        (PdfIndirectReference Stamp, PdfIndirectReference Popup) Stamp(string name)
+        {
+            PdfIndirectReference stamp = update.ReserveObject();
+            PdfIndirectReference popup = update.AddObject(new PdfDictionary([
+                new(Name("Type"), Name("Annot")),
+                new(Name("Subtype"), Name("Popup")),
+                new(Name("Rect"), Rect()),
+                new(Name("P"), references[0]),
+                new(Name("Parent"), stamp),
+                new(Name("NM"), new PdfString("same-popup"u8, PdfStringForm.Literal))
+            ]));
+            update.SetObject(stamp, new PdfDictionary([
+                new(Name("Type"), Name("Annot")),
+                new(Name("Subtype"), Name("Stamp")),
+                new(Name("Rect"), Rect()),
+                new(Name("P"), references[0]),
+                new(Name("Popup"), popup),
+                new(Name("NM"), new PdfString(
+                    Encoding.Latin1.GetBytes(name), PdfStringForm.Literal))
+            ]));
+            return (stamp, popup);
+        }
+        (PdfIndirectReference first, PdfIndirectReference firstPopup) = Stamp("stamp-a");
+        (PdfIndirectReference second, PdfIndirectReference secondPopup) = Stamp("stamp-b");
+        PdfDocument authored = PdfDocument.Open(update
             .ReplaceObject(references[0].ObjectNumber,
                 new PdfDictionary(pages[0].Append(
                     new KeyValuePair<PdfName, PdfObject>(Name("Annots"),
-                        new PdfArray([first, second])))))
+                        new PdfArray([first, firstPopup, second, secondPopup])))))
             .Build());
 
-        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
-            new PdfIncrementalPageEditor(
+        PdfDocument merged = PdfDocument.Open(new PdfIncrementalPageEditor(
                 PdfDocument.Open(new PdfDocumentBuilder().Build()))
-                .AddImportedPage(malformed, 0)
-                .Build());
+            .AddImportedPage(authored, 0)
+            .Build());
 
-        Assert.Contains("/NM value is not unique on the imported page",
-            error.Message, StringComparison.Ordinal);
+        (_, _, PdfDictionary[] mergedPages) = FlatPages(merged);
+        PdfDictionary[] annotations = [.. ((PdfArray)mergedPages[0][Name("Annots")])
+            .Select(value => (PdfDictionary)merged.Resolve((PdfIndirectReference)value))];
+        Assert.Equal(4, annotations.Length);
+        Assert.Equal(4, annotations.Select(annotation => Encoding.Latin1.GetString(
+            ((PdfString)annotation[Name("NM")]).Bytes.Span)).Distinct().Count());
+        foreach (PdfDictionary stamp in annotations.Where(annotation =>
+            annotation[Name("Subtype")].Equals(Name("Stamp"))))
+        {
+            var popup = (PdfDictionary)merged.Resolve((PdfIndirectReference)stamp[Name("Popup")]);
+            var parent = (PdfDictionary)merged.Resolve((PdfIndirectReference)popup[Name("Parent")]);
+            Assert.Equal(((PdfString)stamp[Name("NM")]).Bytes.ToArray(),
+                ((PdfString)parent[Name("NM")]).Bytes.ToArray());
+        }
+    }
+
+    [Fact]
+    public void Build_RenamedDuplicateCannotCollideWithANameOnAnotherImportedPage()
+    {
+        PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage(200, 300).AddBlankPage(200, 300).Build());
+        (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(source);
+        var update = new PdfIncrementalUpdateBuilder(source);
+        // /P is optional, and only an annotation without it can sit on two pages.
+        PdfIndirectReference Note(string name) => update.AddObject(new PdfDictionary([
+            new(Name("Type"), Name("Annot")),
+            new(Name("Subtype"), Name("Text")),
+            new(Name("Rect"), new PdfArray([
+                new PdfInteger(0), new PdfInteger(0), new PdfInteger(10), new PdfInteger(10)
+            ])),
+            new(Name("NM"), new PdfString(Encoding.Latin1.GetBytes(name), PdfStringForm.Literal))
+        ]));
+        PdfIndirectReference first = Note("a");
+        PdfIndirectReference shared = Note("a");
+        PdfIndirectReference other = Note("a-2");
+        update.ReplaceObject(references[0].ObjectNumber, new PdfDictionary(pages[0].Append(
+            new KeyValuePair<PdfName, PdfObject>(Name("Annots"), new PdfArray([first, shared])))));
+        update.ReplaceObject(references[1].ObjectNumber, new PdfDictionary(pages[1].Append(
+            new KeyValuePair<PdfName, PdfObject>(Name("Annots"), new PdfArray([shared, other])))));
+        PdfDocument authored = PdfDocument.Open(update.Build());
+
+        byte[] merged = new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().Build()))
+            .AddImportedPages(authored, [0, 1])
+            .Build();
+
+        PdfIncrementalAnnotationEditor editor = new(PdfDocument.Open(merged));
+        Assert.NotEmpty(editor.AddTextNote(1, 50, 50, "Still editable").Build());
     }
 
     [Fact]
@@ -5414,6 +5659,8 @@ public sealed class PdfIncrementalPageEditorTests
                 new PdfInteger(10), new PdfInteger(10)
             ]))
         ]);
+        if (subtype == "Popup")
+            annotationEntries.Add(new(Name("Parent"), new PdfInteger(7)));
         if (subtype == "Redact")
             annotationEntries.Add(new(Name("Repeat"), new PdfInteger(1)));
         if (subtype == "RedactOverlay")
@@ -9038,59 +9285,6 @@ public sealed class PdfIncrementalPageEditorTests
     }
 
     [Fact]
-    public void Build_ClearsInvalidImportedPageThumbnailWithoutValidatingIt()
-    {
-        PdfDocument original = PdfDocument.Open(new PdfDocumentBuilder()
-            .AddBlankPage(200, 300)
-            .Build());
-        (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(original);
-        var update = new PdfIncrementalUpdateBuilder(original);
-        PdfIndirectReference thumbnail = update.AddObject(new PdfStream(
-            new PdfDictionary([
-                new(Name("Type"), Name("XObject")),
-                new(Name("Width"), new PdfInteger(10)),
-                new(Name("Height"), new PdfInteger(10))
-            ]), []));
-        PdfDictionary page = new(pages[0]
-            .Where(entry => !entry.Key.Equals(Name("Thumb")))
-            .Append(new KeyValuePair<PdfName, PdfObject>(Name("Thumb"), thumbnail)));
-        update.ReplaceObject(references[0].ObjectNumber, page);
-        PdfDocument source = PdfDocument.Open(update.Build());
-
-        byte[] output = new PdfIncrementalPageEditor(
-                PdfDocument.Open(new PdfDocumentBuilder().Build()))
-            .AddImportedPage(source, 0)
-            .ClearPageThumbnail(0)
-            .Build();
-
-        Assert.False(FlatPages(PdfDocument.Open(output)).Pages[0]
-            .ContainsKey(Name("Thumb")));
-    }
-
-    [Fact]
-    public void ExistingTaggedDocument_AllowsIntentionalUntaggedPageReplacement()
-    {
-        PdfDocument target = PdfDocument.Open(BuildTaggedDocument());
-        int removedPageNumber = FlatPages(target).References[0].ObjectNumber;
-        PdfDocument raster = PdfDocument.Open(
-            new PdfDocumentBuilder().AddBlankPage(320, 480).Build());
-
-        PdfDocument result = PdfDocument.Open(new PdfIncrementalPageEditor(target)
-            .RemovePage(0)
-            .InsertImportedPage(0, raster, 0)
-            .AllowUntaggedPageImports()
-            .Build());
-
-        PdfDictionary catalog = ResolveDictionary(result, result.Trailer[Name("Root")]);
-        PdfDictionary root = ResolveDictionary(result, catalog[Name("StructTreeRoot")]);
-        (_, _, PdfDictionary[] pages) = FlatPages(result);
-        Assert.Equal(2, pages.Length);
-        Assert.False(pages[0].ContainsKey(Name("StructParents")));
-        Assert.True(pages[1].ContainsKey(Name("StructParents")));
-        AssertStructureTreeDoesNotReferencePage(result, root, removedPageNumber);
-    }
-
-    [Fact]
     public void ExistingTaggedDocument_RebuildsDirectParentTreeWhenRemovingPage()
     {
         PdfDocument source = PdfDocument.Open(BuildTaggedDocument());
@@ -10994,7 +11188,7 @@ public sealed class PdfIncrementalPageEditorTests
     }
 
     [Fact]
-    public void Build_MergesAcroFormsAndRejectsFieldNameCollisions()
+    public void Build_MergesAcroFormsAndRenamesFieldNameCollisions()
     {
         PdfDocument source = PdfDocument.Open(new PdfDocumentBuilder()
             .AddBlankPage().AddBlankPage()
@@ -11050,9 +11244,11 @@ public sealed class PdfIncrementalPageEditorTests
 
         PdfDocument collision = PdfDocument.Open(new PdfDocumentBuilder()
             .AddBlankPage().AddCheckBox(0, "target", 20, 20, 18, 18).Build());
-        Assert.Throws<NotSupportedException>(() =>
+        PdfDocument renamed = PdfDocument.Open(
             new PdfIncrementalPageEditor(PdfDocument.Open(targetWithForm))
                 .AddImportedDocument(collision).Build());
+        Assert.Equal(["target", "target_2"], Enumerable.Range(0, 2).Select(page =>
+            Assert.Single(PdfFormWidgetReader.ReadPage(renamed, page)).FieldName));
     }
 
     [Fact]
@@ -11310,7 +11506,8 @@ public sealed class PdfIncrementalPageEditorTests
         Assert.Equal([targetChildReference.ObjectNumber, sourceChildReference.ObjectNumber],
             calculationOrder.Select(value =>
                 Assert.IsType<PdfIndirectReference>(value).ObjectNumber));
-        Assert.Equal(2, Assert.IsType<PdfInteger>(sourceChild[Name("Q")]).Value);
+        Assert.Equal(2, Assert.IsType<PdfInteger>(sourceParent[Name("Q")]).Value);
+        Assert.False(sourceChild.ContainsKey(Name("Q")));
 
         static PdfDocument WithIndirectFormScalars(
             PdfDocument document, long signatureFlags, long quadding, bool needAppearances)
@@ -12797,6 +12994,35 @@ public sealed class PdfIncrementalPageEditorTests
             StringComparison.OrdinalIgnoreCase);
     }
 
+    // ISO 32000-1 12.4.2: a range with neither /S nor /P is valid and has empty labels.
+    [Fact]
+    public void Build_KeepsPageLabelRangesWithNeitherStyleNorPrefix()
+    {
+        byte[] source = RawPdfFixtures.RawPdf(
+            "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >> 1 << >> 3 << /S /D /St 2 >>] >> >>",
+            "<< /Type /Pages /Count 4 /Kids [3 0 R 4 0 R 5 0 R 6 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>");
+
+        PdfDocument edited = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(source)).RemovePage(0).Build());
+        (long PageIndex, PdfDictionary Label)[] ranges = PageLabelRanges(edited);
+
+        Assert.Equal([0L, 2L], ranges.Select(range => range.PageIndex));
+        Assert.Empty(ranges[0].Label);
+        AssertLabel(ranges[1].Label, "D", null, 2);
+        Assert.Equal(["", "", "2"], PdfPageLabelReader.Read(edited));
+
+        PdfDocument merged = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage().Build()))
+                .AddImportedDocument(PdfDocument.Open(source))
+                .Build());
+
+        Assert.Equal(["1", "i", "", "", "2"], PdfPageLabelReader.Read(merged));
+    }
+
     [Fact]
     public void Build_RemovesPageLabelsWhenEveryPageIsDeleted()
     {
@@ -13281,6 +13507,109 @@ public sealed class PdfIncrementalPageEditorTests
     }
 
     [Fact]
+    public void Build_ClearsInvalidImportedPageThumbnailWithoutValidatingIt()
+    {
+        PdfDocument original = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage(200, 300)
+            .Build());
+        (_, PdfIndirectReference[] references, PdfDictionary[] pages) = FlatPages(original);
+        var update = new PdfIncrementalUpdateBuilder(original);
+        PdfIndirectReference thumbnail = update.AddObject(new PdfStream(
+            new PdfDictionary([
+                new(Name("Type"), Name("XObject")),
+                new(Name("Width"), new PdfInteger(10)),
+                new(Name("Height"), new PdfInteger(10))
+            ]), []));
+        PdfDictionary page = new(pages[0]
+            .Where(entry => !entry.Key.Equals(Name("Thumb")))
+            .Append(new KeyValuePair<PdfName, PdfObject>(Name("Thumb"), thumbnail)));
+        update.ReplaceObject(references[0].ObjectNumber, page);
+        PdfDocument source = PdfDocument.Open(update.Build());
+
+        byte[] output = new PdfIncrementalPageEditor(
+                PdfDocument.Open(new PdfDocumentBuilder().Build()))
+            .AddImportedPage(source, 0)
+            .ClearPageThumbnail(0)
+            .Build();
+
+        Assert.False(FlatPages(PdfDocument.Open(output)).Pages[0]
+            .ContainsKey(Name("Thumb")));
+    }
+
+    [Fact]
+    public void Build_SetsExplicitFormWidgetTabSequence()
+    {
+        PdfDocument document = PdfDocument.Open(new PdfDocumentBuilder()
+            .AddBlankPage()
+            .AddTextField(0, "first", 10, 10, 80, 20)
+            .AddTextField(0, "second", 10, 40, 80, 20)
+            .Build());
+        PdfFormWidgetInfo[] widgets = [.. PdfFormWidgetReader.ReadPage(document, 0)];
+
+        PdfDocument reordered = PdfDocument.Open(new PdfIncrementalPageEditor(document)
+            .SetFormWidgetTabOrder(0,
+                [widgets[1].ObjectNumber, widgets[0].ObjectNumber])
+            .Build());
+
+        Assert.Equal(["second", "first"], PdfFormWidgetReader.ReadPage(reordered, 0)
+            .Select(widget => widget.FieldName));
+        PdfDictionary page = FlatPages(reordered).Pages[0];
+        Assert.Equal("A", Assert.IsType<PdfName>(page[Name("Tabs")]).ValueAsLatin1());
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalPageEditor(document)
+            .SetFormWidgetTabOrder(0, [widgets[0].ObjectNumber]));
+    }
+
+    [Fact]
+    public void ExistingTaggedDocument_AllowsIntentionalUntaggedPageReplacement()
+    {
+        PdfDocument target = PdfDocument.Open(BuildTaggedDocument());
+        int removedPageNumber = FlatPages(target).References[0].ObjectNumber;
+        PdfDocument raster = PdfDocument.Open(
+            new PdfDocumentBuilder().AddBlankPage(320, 480).Build());
+
+        PdfDocument result = PdfDocument.Open(new PdfIncrementalPageEditor(target)
+            .RemovePage(0)
+            .InsertImportedPage(0, raster, 0)
+            .AllowUntaggedPageImports()
+            .Build());
+
+        PdfDictionary catalog = ResolveDictionary(result, result.Trailer[Name("Root")]);
+        PdfDictionary root = ResolveDictionary(result, catalog[Name("StructTreeRoot")]);
+        (_, _, PdfDictionary[] pages) = FlatPages(result);
+        Assert.Equal(2, pages.Length);
+        Assert.False(pages[0].ContainsKey(Name("StructParents")));
+        Assert.True(pages[1].ContainsKey(Name("StructParents")));
+        AssertStructureTreeDoesNotReferencePage(result, root, removedPageNumber);
+    }
+
+    [Fact]
+    public void SetFormWidgetVisibility_ComposesWithRectangleChanges()
+    {
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "answer", 20, 30, 160, 24, "Original")
+            .Build();
+        PdfDocument original = PdfDocument.Open(source);
+        PdfFormWidgetInfo widget = Assert.Single(PdfFormWidgetReader.ReadPage(original, 0));
+
+        PdfDocument updated = PdfDocument.Open(new PdfIncrementalPageEditor(original)
+            .SetFormWidgetRectangle(widget.ObjectNumber, widget.Generation,
+                72, 500, 232, 524)
+            .SetFormWidgetVisibility(widget.ObjectNumber, widget.Generation,
+                PdfFormFieldVisibility.HiddenButPrintable)
+            .Build());
+        PdfFormWidgetInfo changed = Assert.Single(PdfFormWidgetReader.ReadPage(updated, 0));
+
+        Assert.Equal("Original", changed.Value);
+        Assert.Equal(72, changed.Left);
+        Assert.Equal(36, changed.AnnotationFlags);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PdfIncrementalPageEditor(original)
+            .SetFormWidgetVisibility(widget.ObjectNumber, widget.Generation,
+                (PdfFormFieldVisibility)99));
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(original)
+            .SetFormWidgetVisibility(9999, 0, PdfFormFieldVisibility.Hidden).Build());
+    }
+
+    [Fact]
     public void SetTextFieldValue_PreservesCombBehaviorAndComposesWithReordering()
     {
         byte[] source = new PdfDocumentBuilder().AddBlankPage().AddBlankPage()
@@ -13678,6 +14007,275 @@ public sealed class PdfIncrementalPageEditorTests
     }
 
     [Fact]
+    public void SetFormFieldFlags_PreservesTypeFlagsAndComposesWithValues()
+    {
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "name", 10, 10, 100, 20, "Old")
+            .AddRadioGroup("plan", [
+                new PdfRadioButtonOption(0, 10, 40, 20, 20, "Free"),
+                new PdfRadioButtonOption(0, 40, 40, 20, 20, "Pro")], "Free")
+            .Build();
+
+        PdfDocument updated = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(source))
+                .SetTextFieldValue("name", "New")
+                .SetFormFieldFlags("name", readOnly: true, required: false, noExport: true)
+                .SetFormFieldFlags("plan", readOnly: false, required: true, noExport: false)
+                .Build());
+        IReadOnlyList<PdfFormWidgetInfo> widgets = PdfFormWidgetReader.ReadPage(updated, 0);
+
+        PdfFormWidgetInfo name = widgets.Single(widget => widget.FieldName == "name");
+        Assert.Equal("New", name.Value);
+        Assert.Equal(5, name.Flags & 7);
+        PdfFormWidgetInfo plan = widgets.First(widget => widget.FieldName == "plan");
+        Assert.Equal((1L << 15) | 2, plan.Flags);
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalPageEditor(updated)
+            .SetFormFieldFlags(" ", false, false, false));
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(updated)
+            .SetFormFieldFlags("missing", false, false, false).Build());
+    }
+
+    [Fact]
+    public void SetTextFieldBehavior_PreservesOtherFlagsAndComposesWithValues()
+    {
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "name", 10, 10, 100, 40, "Old", options:
+                new PdfTextFieldOptions
+                {
+                    Required = true,
+                    DoNotSpellCheck = true
+                })
+            .AddCheckBox(0, "approved", 10, 60, 20, 20)
+            .Build();
+
+        PdfDocument updated = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(source))
+                .SetTextFieldValue("name", "New")
+                .SetTextFieldBehavior("name", multiline: true, doNotScroll: true,
+                    PdfTextFieldAlignment.Right)
+                .Build());
+        PdfFormWidgetInfo name = PdfFormWidgetReader.ReadPage(updated, 0)
+            .Single(widget => widget.FieldName == "name");
+
+        Assert.Equal("New", name.Value);
+        Assert.Equal(PdfTextFieldAlignment.Right, name.Alignment);
+        Assert.NotEqual(0, name.Flags & (1L << 1));
+        Assert.NotEqual(0, name.Flags & (1L << 12));
+        Assert.NotEqual(0, name.Flags & (1L << 22));
+        Assert.NotEqual(0, name.Flags & (1L << 23));
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldBehavior(" ", false, false, PdfTextFieldAlignment.Left));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldBehavior("name", false, false, (PdfTextFieldAlignment)99));
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldBehavior("approved", false, false,
+                PdfTextFieldAlignment.Left).Build());
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldBehavior("missing", false, false,
+                PdfTextFieldAlignment.Left).Build());
+    }
+
+    [Fact]
+    public void SetTextFieldAppearance_ChangesStyleWithoutChangingValue()
+    {
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "name", 10, 10, 100, 20, "Steve")
+            .AddCheckBox(0, "approved", 10, 40, 20, 20)
+            .Build();
+        var style = new PdfFormFieldAppearanceStyle
+        {
+            BackgroundColor = new PdfRgbColor(0.9, 0.8, 0.7),
+            BorderColor = new PdfRgbColor(0.1, 0.2, 0.3),
+            TextColor = new PdfRgbColor(0.3, 0.2, 0.1),
+            BorderWidth = 2,
+            BorderStyle = PdfFormFieldBorderStyle.Dashed,
+            DashPattern = [3, 2]
+        };
+
+        PdfDocument updated = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(source))
+                .SetTextFieldAppearance("name", style, fontSize: 14)
+                .Build());
+        PdfFormWidgetInfo name = PdfFormWidgetReader.ReadPage(updated, 0)
+            .Single(widget => widget.FieldName == "name");
+
+        Assert.Equal("Steve", name.Value);
+        Assert.Equal(style.BackgroundColor, name.BackgroundColor);
+        Assert.Equal(style.BorderColor, name.BorderColor);
+        Assert.Contains("14 Tf", name.DefaultAppearance);
+        Assert.Contains("0.3 0.2 0.1 rg", name.DefaultAppearance);
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldAppearance(" ", style));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldAppearance("name", style, fontSize: 0));
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldAppearance("approved", style).Build());
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldAppearance("missing", style).Build());
+    }
+
+    // A value already waiting in the editor must still get its font when the border call brings the callback.
+    [Fact]
+    public void SetTextFieldBorder_AfterAPendingValue_EmbedsTheFontTheCallbackGives()
+    {
+        TrueTypeFont font = TrueTypeFont.Load(
+            TrueTypeFontTests.BuildTestFont(format12: true));
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "unicode", 20, 20, 160, 24, string.Empty, 11)
+            .Build();
+
+        byte[] updated = new PdfIncrementalPageEditor(PdfDocument.Open(source))
+            .SetTextFieldValue("unicode", "😀")
+            .SetTextFieldBorder("unicode", new PdfRgbColor(1, 0, 0), 1, PdfFormFieldBorderStyle.Solid,
+                fontForValue: value => font)
+            .Build();
+
+        Assert.Equal(1, CountAsciiOccurrences(updated, "/FontFile2"));
+    }
+
+    [Fact]
+    public void SetTextFieldBorder_ChangesOnlyTheBorder()
+    {
+        var background = new PdfRgbColor(0.9, 0.8, 0.7);
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "name", 10, 10, 100, 20, "Steve", appearanceStyle: new PdfFormFieldAppearanceStyle
+            {
+                BackgroundColor = background,
+                TextColor = new PdfRgbColor(0.3, 0.2, 0.1)
+            })
+            .AddCheckBox(0, "approved", 10, 40, 20, 20)
+            .Build();
+        var red = new PdfRgbColor(1, 0, 0);
+
+        PdfDocument updated = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(source))
+                .SetTextFieldBorder("name", red, 2, PdfFormFieldBorderStyle.Dashed)
+                .Build());
+        PdfFormWidgetInfo name = PdfFormWidgetReader.ReadPage(updated, 0)
+            .Single(widget => widget.FieldName == "name");
+        var widget = Assert.IsType<PdfDictionary>(
+            updated.Resolve(new PdfIndirectReference(name.ObjectNumber, name.Generation)));
+        var bs = Assert.IsType<PdfDictionary>(widget[new PdfName("BS"u8)]);
+
+        Assert.Equal("Steve", name.Value);
+        Assert.Equal(red, name.BorderColor);
+        Assert.Equal(background, name.BackgroundColor);
+        Assert.Contains("0.3 0.2 0.1 rg", name.DefaultAppearance);
+        Assert.Equal(2d, bs[new PdfName("W"u8)] switch { PdfInteger i => i.Value, PdfReal r => r.Value, _ => -1 });
+        Assert.Equal("D", Assert.IsType<PdfName>(bs[new PdfName("S"u8)]).ValueAsLatin1());
+        Assert.Equal(2, name.BorderWidth);
+        Assert.Equal(PdfFormFieldBorderStyle.Dashed, name.BorderStyle);
+
+        PdfFormWidgetInfo cleared = PdfFormWidgetReader.ReadPage(PdfDocument.Open(
+            new PdfIncrementalPageEditor(updated)
+                .SetTextFieldBorder("name", null, 0, PdfFormFieldBorderStyle.Solid)
+                .Build()), 0).Single(widget => widget.FieldName == "name");
+        Assert.Null(cleared.BorderColor);
+        Assert.Equal(0, cleared.BorderWidth);
+        Assert.Equal("Steve", cleared.Value);
+
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldBorder(" ", red, 1, PdfFormFieldBorderStyle.Solid));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldBorder("name", red, -1, PdfFormFieldBorderStyle.Solid));
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(updated)
+            .SetTextFieldBorder("approved", red, 1, PdfFormFieldBorderStyle.Solid).Build());
+    }
+
+    [Fact]
+    public void SetChoiceFieldBehavior_PreservesChoiceTypeAndComposesWithValues()
+    {
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddComboBox(0, "region", 10, 10, 100, 20,
+                ["North", "South"], "North", editable: true)
+            .AddTextField(0, "name", 10, 40, 100, 20)
+            .Build();
+
+        PdfDocument updated = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(source))
+                .SetChoiceFieldValue("region", "South")
+                .SetChoiceFieldBehavior("region", PdfTextFieldAlignment.Center,
+                    sortOptions: true, doNotSpellCheck: true,
+                    commitOnSelectionChange: true)
+                .Build());
+        PdfFormWidgetInfo region = PdfFormWidgetReader.ReadPage(updated, 0)
+            .Single(widget => widget.FieldName == "region");
+
+        Assert.Equal("South", region.Value);
+        Assert.Equal(PdfTextFieldAlignment.Center, region.Alignment);
+        Assert.NotEqual(0, region.Flags & (1L << 17));
+        Assert.NotEqual(0, region.Flags & (1L << 18));
+        Assert.NotEqual(0, region.Flags & (1L << 19));
+        Assert.NotEqual(0, region.Flags & (1L << 22));
+        Assert.NotEqual(0, region.Flags & (1L << 26));
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalPageEditor(updated)
+            .SetChoiceFieldBehavior(" ", PdfTextFieldAlignment.Left,
+                false, false, false));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PdfIncrementalPageEditor(updated)
+            .SetChoiceFieldBehavior("region", (PdfTextFieldAlignment)99,
+                false, false, false));
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(updated)
+            .SetChoiceFieldBehavior("name", PdfTextFieldAlignment.Left,
+                false, false, false).Build());
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(updated)
+            .SetChoiceFieldBehavior("missing", PdfTextFieldAlignment.Left,
+                false, false, false).Build());
+    }
+
+    [Fact]
+    public void RenameFormField_RenamesTerminalAndParentFieldsWithoutChangingValues()
+    {
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "customer.name", 10, 10, 100, 20, "Steve")
+            .AddTextField(0, "customer.email", 10, 40, 100, 20, "steve@example.com")
+            .Build();
+
+        byte[] terminalBytes = new PdfIncrementalPageEditor(PdfDocument.Open(source))
+            .RenameFormField("customer.name", "fullName")
+            .Build();
+        Assert.Equal(source, terminalBytes.AsSpan(0, source.Length).ToArray());
+        PdfDocument terminal = PdfDocument.Open(terminalBytes);
+        IReadOnlyList<PdfFormWidgetInfo> terminalWidgets =
+            PdfFormWidgetReader.ReadPage(terminal, 0);
+        Assert.Equal("Steve", terminalWidgets.Single(
+            widget => widget.FieldName == "customer.fullName").Value);
+        Assert.Equal("steve@example.com", terminalWidgets.Single(
+            widget => widget.FieldName == "customer.email").Value);
+
+        PdfDocument parent = PdfDocument.Open(
+            new PdfIncrementalPageEditor(terminal)
+                .RenameFormField("customer", "client")
+                .Build());
+        IReadOnlyList<PdfFormWidgetInfo> parentWidgets =
+            PdfFormWidgetReader.ReadPage(parent, 0);
+        Assert.Contains(parentWidgets,
+            widget => widget.FieldName == "client.fullName" && widget.Value == "Steve");
+        Assert.Contains(parentWidgets,
+            widget => widget.FieldName == "client.email" && widget.Value == "steve@example.com");
+    }
+
+    [Fact]
+    public void RenameFormField_RejectsInvalidMissingAndDuplicateNames()
+    {
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "customer.name", 10, 10, 100, 20)
+            .AddTextField(0, "customer.email", 10, 40, 100, 20)
+            .Build();
+        PdfDocument document = PdfDocument.Open(source);
+
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalPageEditor(document)
+            .RenameFormField(" ", "name"));
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalPageEditor(document)
+            .RenameFormField("customer.name", " "));
+        Assert.Throws<ArgumentException>(() => new PdfIncrementalPageEditor(document)
+            .RenameFormField("customer.name", "contact.name"));
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(document)
+            .RenameFormField("missing", "renamed").Build());
+        Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(document)
+            .RenameFormField("customer.name", "email").Build());
+    }
+
+    [Fact]
     public void SetFieldDefaultValues_ChangeDefaultsWithoutChangingCurrentValues()
     {
         byte[] source = new PdfDocumentBuilder().AddBlankPage()
@@ -13860,6 +14458,54 @@ public sealed class PdfIncrementalPageEditorTests
         Assert.Throws<InvalidOperationException>(() =>
             new PdfIncrementalPageEditor(PdfDocument.Open(source))
                 .RemoveFormField("missing")
+                .Build());
+    }
+
+    [Fact]
+    public void SetFormCalculationOrder_WritesNamedFieldReferencesAndClearsOrder()
+    {
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "customer.first", 10, 10, 100, 20)
+            .AddTextField(0, "customer.last", 10, 40, 100, 20)
+            .Build();
+
+        PdfDocument ordered = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(source))
+                .SetFormCalculationOrder(["customer.last", "customer.first"])
+                .Build());
+        PdfDictionary catalog = ResolveDictionary(
+            ordered, ordered.Trailer[Name("Root")]);
+        PdfDictionary form = DictionaryValue(ordered, catalog[Name("AcroForm")]);
+        PdfArray order = Assert.IsType<PdfArray>(form[Name("CO")]);
+        Assert.Equal(["last", "first"], order.Select(item =>
+        {
+            PdfDictionary field = ResolveDictionary(ordered, item);
+            return DecodeUnicode(Assert.IsType<PdfString>(field[Name("T")]));
+        }));
+
+        PdfDocument cleared = PdfDocument.Open(
+            new PdfIncrementalPageEditor(ordered)
+                .SetFormCalculationOrder([])
+                .Build());
+        PdfDictionary clearedCatalog = ResolveDictionary(
+            cleared, cleared.Trailer[Name("Root")]);
+        Assert.False(DictionaryValue(
+            cleared, clearedCatalog[Name("AcroForm")]).ContainsKey(Name("CO")));
+    }
+
+    [Fact]
+    public void SetFormCalculationOrder_RejectsDuplicateAndMissingNames()
+    {
+        byte[] source = new PdfDocumentBuilder().AddBlankPage()
+            .AddTextField(0, "first", 10, 10, 100, 20)
+            .Build();
+
+        Assert.Throws<ArgumentException>(() =>
+            new PdfIncrementalPageEditor(PdfDocument.Open(source))
+                .SetFormCalculationOrder(["first", "first"]));
+        Assert.Throws<InvalidOperationException>(() =>
+            new PdfIncrementalPageEditor(PdfDocument.Open(source))
+                .SetFormCalculationOrder(["missing"])
                 .Build());
     }
 
@@ -15050,5 +15696,91 @@ public sealed class PdfIncrementalPageEditorTests
             ])))));
         return update.Build();
     }
+    // #455: PDFium writes an /Indexed lookup a byte longer than the palette; the extra bytes are never indexed.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(40)]
+    public void Build_AcceptsImportedIndexedLookupLongerThanItsPalette(int extraBytes)
+    {
+        string lookup = new string('\0', 3) + "ÿ\0\0" + new string('\0', extraBytes);
+        PdfDocument source = PdfDocument.Open(RawPdfFixtures.RawPdf(
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Im2 5 0 R >> >> /Contents 4 0 R >>",
+            RawPdfFixtures.StreamObject("", "q 100 0 0 100 50 50 cm /Im2 Do Q"),
+            RawPdfFixtures.StreamObject("/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 1 /ColorSpace [/Indexed /DeviceRGB 1 6 0 R]",
+                new string('ª', 8)),
+            RawPdfFixtures.StreamObject("", lookup)));
+
+        PdfDocument merged = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage().Build()))
+                .AddImportedDocument(source)
+                .Build());
+
+        Assert.Equal(2, PdfDocumentInformation.Read(merged).PageCount);
+        // The viewer draws the image from the same lookup: 0xAA samples alternate red and black columns.
+        byte[] pixels = new KillerPdf.Engine.Rendering.PdfPageRenderer(merged).Render(1,
+            new KillerPdf.Engine.Rendering.PdfRenderOptions(200, 200) { CacheResult = false, MaximumParallelism = 1 })
+            .Pixels.ToArray();
+        int redPixel = (100 * 200 + 56) * 4;
+        Assert.Equal([0, 0, 255], pixels[redPixel..(redPixel + 3)]);
+    }
+
+    // #455: Microsoft Print To PDF writes /PieceInfo dates as UTF-16BE text strings, which are still PDF dates.
+    [Theory]
+    [InlineData("D:20260711135232Z", true)]
+    [InlineData("D:20260711135232+09'00'", true)]
+    [InlineData("D:20260711135232Z", false)]
+    public void Build_AcceptsImportedPieceInfoDatesWrittenAsUnicodeTextStrings(string date, bool utf16)
+    {
+        byte[] bytes = utf16
+            ? [0xFE, 0xFF, .. Encoding.BigEndianUnicode.GetBytes(date)]
+            : [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes(date)];
+        string hex = Convert.ToHexString(bytes);
+        PdfDocument source = PdfDocument.Open(RawPdfFixtures.RawPdf(
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            $"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /PieceInfo << /InDesign << /LastModified <{hex}> /Private << >> >> >> >>"));
+
+        PdfDocument merged = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage().Build()))
+                .AddImportedDocument(source)
+                .Build());
+
+        Assert.Equal(2, PdfDocumentInformation.Read(merged).PageCount);
+    }
+
+    // #455: iLovePDF names three C2PA manifests "Content Credentials"; every one of them must survive the merge.
+    [Fact]
+    public void Build_KeepsEveryImportedEmbeddedFileWhoseNameTreeKeysRepeat()
+    {
+        PdfDocument source = PdfDocument.Open(RawPdfFixtures.RepeatedContentCredentials());
+
+        PdfDocument merged = PdfDocument.Open(
+            new PdfIncrementalPageEditor(PdfDocument.Open(new PdfDocumentBuilder().AddBlankPage().Build()))
+                .AddImportedDocument(source)
+                .Build());
+        IReadOnlyList<PdfAttachmentInfo> attachments = PdfAttachmentReader.Read(merged);
+
+        Assert.Equal(3, attachments.Count);
+        Assert.Equal(3, attachments.Select(item => item.NameTreeKey).Distinct().Count());
+        Assert.All(attachments, item => Assert.StartsWith("Content Credentials", item.NameTreeKey));
+        Assert.Equal(["manifest 0", "manifest 1", "manifest 2"], attachments
+            .Select(item => Encoding.ASCII.GetString(item.Data.Span)).Order());
+
+        // The same file opened first, as the merge target, keeps its three files beside the source's.
+        PdfDocument target = PdfDocument.Open(new PdfIncrementalPageEditor(source)
+            .AddImportedDocument(PdfDocument.Open(new PdfDocumentBuilder()
+                .AddBlankPage()
+                .AddAttachment("Content Credentials", "source payload"u8.ToArray(), "text/plain")
+                .Build()))
+            .Build());
+        IReadOnlyList<PdfAttachmentInfo> targetAttachments = PdfAttachmentReader.Read(target);
+
+        Assert.Equal(4, targetAttachments.Select(item => item.NameTreeKey).Distinct().Count());
+        Assert.Equal(["manifest 0", "manifest 1", "manifest 2", "source payload"], targetAttachments
+            .Select(item => Encoding.ASCII.GetString(item.Data.Span)).Order());
+    }
+
     private static PdfName Name(string value) => new(Encoding.ASCII.GetBytes(value));
 }

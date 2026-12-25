@@ -56,7 +56,7 @@ internal static class PdfEngineBurn
             double visualWidth = rotation is 90 or 270 ? page.Height : page.Width;
             double visualHeight = rotation is 90 or 270 ? page.Width : page.Height;
             var content = new PdfContentStreamBuilder().SaveState();
-            ApplyVisualTransform(content, page.X, page.Y, page.Width, page.Height, rotation);
+            ApplyVisualTransform(content, page.Left, page.Bottom, page.Width, page.Height, rotation);
 
             if (hasWatermark) DrawWatermark(content, stamps!, watermark, visualWidth, visualHeight, fonts);
             if (hasNumber) DrawNumber(content, stamps!, pageIndex, firstNumberPage, pages.Count,
@@ -105,7 +105,7 @@ internal static class PdfEngineBurn
                 if (placedText.Count > 0)
                 {
                     var textContent = new PdfContentStreamBuilder().SaveState();
-                    ApplyVisualTransform(textContent, page.X, page.Y, page.Width, page.Height, rotation);
+                    ApplyVisualTransform(textContent, page.Left, page.Bottom, page.Width, page.Height, rotation);
                     foreach (TextAnnotation text in placedText) DrawText(textContent, text, sx, sy, fonts);
                     textContent.RestoreState();
                     editor.AppendPageDescribedContent(pageIndex, page.Width, page.Height, textContent,

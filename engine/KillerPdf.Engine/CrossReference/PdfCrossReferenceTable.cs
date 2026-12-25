@@ -1,4 +1,6 @@
 using System.Collections;
+using KillerPdf.Engine.Documents;
+using KillerPdf.Engine.Filters;
 using KillerPdf.Engine.Objects;
 using KillerPdf.Engine.Parsing;
 using KillerPdf.Engine.Syntax;
@@ -14,6 +16,8 @@ public sealed class PdfCrossReferenceTable : IReadOnlyDictionary<int, PdfCrossRe
     /// <summary>Maximum number of incremental revisions accepted during bounded traversal.</summary>
     public const int MaximumRevisionCount = 1_024;
     private static readonly PdfName SizeName = new("Size"u8);
+    private static readonly PdfName RootName = new("Root"u8);
+    private static readonly PdfName TypeName = new("Type"u8);
     private static readonly PdfName IdName = new("ID"u8);
     private static readonly PdfName EncryptName = new("Encrypt"u8);
     private static readonly PdfName LinearizedName = new("Linearized"u8);
@@ -26,6 +30,10 @@ public sealed class PdfCrossReferenceTable : IReadOnlyDictionary<int, PdfCrossRe
 
     private readonly Dictionary<int, PdfCrossReferenceEntry> _entries;
     private readonly List<Revision> _revisions;
+    private readonly Dictionary<int, HashSet<(int ObjectNumber, int Index)>> _recoveredHeaders = [];
+    private readonly Lock _compressedIndexSync = new();
+    private Dictionary<PdfCrossReferenceSection, Dictionary<long, List<(int ObjectNumber, int Index)>>>?
+        _compressedEntriesBySection;
 
     private PdfCrossReferenceTable(
         PdfHeader header,
@@ -53,6 +61,8 @@ public sealed class PdfCrossReferenceTable : IReadOnlyDictionary<int, PdfCrossRe
     internal HashSet<(int ObjectNumber, int Index)> RegisteredHeadersForCurrentObjectStream(
         int streamNumber)
     {
+        if (_recoveredHeaders.TryGetValue(streamNumber, out var recovered))
+            return [.. recovered];
         if (!_entries.TryGetValue(streamNumber, out PdfCrossReferenceEntry current)
             || current.Type != PdfCrossReferenceEntryType.InUse)
             return [];
@@ -81,11 +91,33 @@ public sealed class PdfCrossReferenceTable : IReadOnlyDictionary<int, PdfCrossRe
 
         void AddRegistrations(PdfCrossReferenceSection section)
         {
-            foreach (PdfCrossReferenceEntry candidate in section.Values)
-                if (candidate.Type == PdfCrossReferenceEntryType.Compressed
-                    && candidate.Field1 == streamNumber)
-                    result.Add((candidate.ObjectNumber, candidate.Field2));
+            if (CompressedEntriesByStream(section).TryGetValue(streamNumber,
+                    out List<(int ObjectNumber, int Index)>? registrations))
+                result.UnionWith(registrations);
         }
+    }
+
+    // Groups each section's compressed entries by object stream once, so looking up one
+    // stream's registrations does not scan every entry of every revision again.
+    private Dictionary<long, List<(int ObjectNumber, int Index)>> CompressedEntriesByStream(
+        PdfCrossReferenceSection section)
+    {
+        using Lock.Scope scope = _compressedIndexSync.EnterScope();
+        _compressedEntriesBySection ??= new(ReferenceEqualityComparer.Instance);
+        if (_compressedEntriesBySection.TryGetValue(section,
+                out Dictionary<long, List<(int ObjectNumber, int Index)>>? index))
+            return index;
+        index = [];
+        foreach (PdfCrossReferenceEntry candidate in section.Values)
+        {
+            if (candidate.Type != PdfCrossReferenceEntryType.Compressed)
+                continue;
+            if (!index.TryGetValue(candidate.Field1, out List<(int ObjectNumber, int Index)>? registrations))
+                index.Add(candidate.Field1, registrations = []);
+            registrations.Add((candidate.ObjectNumber, candidate.Field2));
+        }
+        _compressedEntriesBySection.Add(section, index);
+        return index;
     }
 
     /// <summary>Gets the trailer belonging to the newest primary section.</summary>
@@ -124,8 +156,241 @@ public sealed class PdfCrossReferenceTable : IReadOnlyDictionary<int, PdfCrossRe
     public static PdfCrossReferenceTable Read(
         ReadOnlyMemory<byte> source, bool compatibilityRecovery = false)
     {
-        PdfHeader header = PdfHeader.Parse(source.Span);
-        PdfStartXref startXref = PdfStartXref.Find(source.Span);
+        if (!compatibilityRecovery) return ReadChain(source, compatibilityRecovery: false);
+        try
+        {
+            return ReadChain(source, compatibilityRecovery: true);
+        }
+        catch (Exception exception) when (exception is PdfSyntaxException or FormatException
+            or NotSupportedException or OverflowException or PdfFilterException)
+        {
+            // The cross-reference data is unusable. Mainstream viewers rebuild it by scanning
+            // the file for indirect objects and a trailer; do the same before giving up.
+            return ReconstructFromScan(source, exception);
+        }
+    }
+
+    internal static PdfCrossReferenceTable RecoverPageStructure(
+        ReadOnlyMemory<byte> source, PdfCrossReferenceTable current)
+    {
+        var table = ReconstructFromScan(source,
+            new InvalidOperationException("The document page structure is invalid."));
+        // Physical scans must not resurrect objects explicitly freed by a later revision.
+        foreach (var pair in current)
+            if (pair.Value.Type is PdfCrossReferenceEntryType.Free or PdfCrossReferenceEntryType.Null
+                && (pair.Value.Field2 != 65_535 || current.AllSections.Any(section => section.ContainsKey(0))))
+                table._entries[pair.Key] = pair.Value;
+        return table;
+    }
+
+    internal PdfCrossReferenceTable WithRecoveredPageObjects(
+        IReadOnlyDictionary<int, PdfObject> replacements, PdfIndirectReference catalog)
+    {
+        var entries = new Dictionary<int, PdfCrossReferenceEntry>(_entries);
+        foreach (int number in replacements.Keys)
+            if (!entries.TryGetValue(number, out PdfCrossReferenceEntry entry)
+                || entry.Type is PdfCrossReferenceEntryType.Free or PdfCrossReferenceEntryType.Null)
+                entries[number] = new(number, PdfCrossReferenceEntryType.InUse, 0, 0);
+        var trailer = MergedTrailer.ToDictionary(pair => pair.Key, pair => pair.Value);
+        trailer[RootName] = catalog;
+        trailer[SizeName] = new PdfInteger(checked(entries.Keys.Max() + 1));
+        var section = new PdfCrossReferenceSection(StartXref.Offset, entries.Values,
+            new PdfDictionary(trailer), isStream: false, compatibilityRecovery: true);
+        var table = new PdfCrossReferenceTable(Header, StartXref, [new Revision(section, null)], entries);
+        foreach (var pair in _recoveredHeaders)
+            table._recoveredHeaders.Add(pair.Key, [.. pair.Value]);
+        return table;
+    }
+
+    private static PdfCrossReferenceTable ReconstructFromScan(
+        ReadOnlyMemory<byte> source, Exception original)
+    {
+        PdfHeader header = PdfHeader.ParseWithCompatibilityRecovery(source.Span);
+        var entries = new Dictionary<int, PdfCrossReferenceEntry>();
+        RebuildEntries(source, header.Offset, source.Length, entries);
+        if (entries.Count == 0) throw new PdfSyntaxException(
+            "The PDF contains no recoverable indirect objects", header.Offset);
+        var recoveredHeaders = RecoverObjectStreamEntries(source, entries);
+
+        PdfDictionary? trailer = null;
+        try
+        {
+            trailer = RecoverFinalSection(source).Trailer;
+        }
+        catch (PdfSyntaxException)
+        {
+        }
+        if (trailer is null || !trailer.ContainsKey(RootName))
+        {
+            var found = new Dictionary<PdfName, PdfObject>();
+            foreach (var entry in trailer ?? new PdfDictionary([]))
+                found[entry.Key] = entry.Value;
+            if (trailer is null)
+                foreach (var entry in RecoverTrailerEntries(source))
+                    found[entry.Key] = entry.Value;
+            foreach (PdfCrossReferenceEntry entry in entries.Values
+                .Where(entry => entry.Type == PdfCrossReferenceEntryType.InUse)
+                .OrderBy(entry => entry.Field1))
+            {
+                try
+                {
+                    PdfIndirectObject indirect = new PdfObjectParser(source, checked((int)entry.Field1),
+                        allowDuplicateDictionaryKeys: true)
+                    { ShareOwnedStreamData = true }.ParseIndirectObject();
+                    PdfDictionary? dictionary = indirect.Value switch
+                    {
+                        PdfDictionary direct => direct,
+                        PdfStream stream => stream.Dictionary,
+                        _ => null
+                    };
+                    if (dictionary is null) continue;
+                    if (dictionary.TryGetValue(TypeName, out PdfObject? type) && type is PdfName typeName)
+                    {
+                        if (typeName.ValueAsLatin1() == "XRef")
+                        {
+                            foreach (var pair in dictionary)
+                                if (pair.Key.ValueAsLatin1() is "Root" or "Info" or "ID" or "Encrypt")
+                                    found[pair.Key] = pair.Value;
+                        }
+                        else if (typeName.ValueAsLatin1() == "Catalog" && !found.ContainsKey(RootName))
+                            found[RootName] = new PdfIndirectReference(indirect.ObjectNumber, indirect.Generation);
+                    }
+                }
+                catch (Exception error) when (error is PdfSyntaxException or FormatException
+                    or NotSupportedException or OverflowException)
+                {
+                }
+            }
+            if (!found.ContainsKey(RootName))
+                throw new PdfSyntaxException(
+                    "The PDF cross-reference data could not be rebuilt: " + original.Message, 0);
+            found[SizeName] = new PdfInteger(entries.Keys.Max() + 1);
+            trailer = new PdfDictionary(found);
+        }
+        entries[0] = new PdfCrossReferenceEntry(0, PdfCrossReferenceEntryType.Free, 0, 65_535);
+        var section = new PdfCrossReferenceSection(header.Offset, entries.Values, trailer,
+            isStream: false, compatibilityRecovery: true);
+        var startXref = new PdfStartXref(header.Offset, header.Offset);
+        var table = new PdfCrossReferenceTable(header, startXref,
+            [new Revision(section, null)], entries);
+        foreach (var pair in recoveredHeaders)
+            table._recoveredHeaders.Add(pair.Key, pair.Value);
+        return table;
+    }
+
+    // A damaged trailer keyword leaves its dictionary intact behind the last object. Reading that
+    // dictionary on its own keeps the catalog, information, identifier and encryption entries the
+    // pages depend on: without /Encrypt a protected file reads as ciphertext and looks unprotected.
+    private static IEnumerable<KeyValuePair<PdfName, PdfObject>> RecoverTrailerEntries(
+        ReadOnlyMemory<byte> source)
+    {
+        ReadOnlySpan<byte> bytes = source.Span;
+        int lastObject = Math.Max(bytes.LastIndexOf("endobj"u8), bytes.LastIndexOf("endstream"u8));
+        if (lastObject < 0) return [];
+        int dictionary = bytes[lastObject..].IndexOf("<<"u8);
+        if (dictionary < 0) return [];
+        try
+        {
+            if (new PdfObjectParser(source, lastObject + dictionary, allowDuplicateDictionaryKeys: true)
+                .ParseObject() is not PdfDictionary trailer)
+                return [];
+            return trailer.Where(entry => entry.Key.ValueAsLatin1() is "Root" or "Info" or "ID" or "Encrypt").ToList();
+        }
+        catch (Exception error) when (error is PdfSyntaxException or FormatException
+            or NotSupportedException or OverflowException)
+        {
+            return [];
+        }
+    }
+
+    private static Dictionary<int, HashSet<(int ObjectNumber, int Index)>> RecoverObjectStreamEntries(
+        ReadOnlyMemory<byte> source, Dictionary<int, PdfCrossReferenceEntry> entries)
+    {
+        var registrations = new Dictionary<int, HashSet<(int ObjectNumber, int Index)>>();
+        int remainingHeaders = PdfCrossReferenceReader.MaximumEntriesPerSection;
+        // Physical offsets retain the newest definition even when its predecessor was compressed.
+        var offsets = entries.ToDictionary(pair => pair.Key, pair => pair.Value.Field1);
+        foreach (PdfCrossReferenceEntry entry in entries.Values.OrderBy(item => item.Field1).ToArray())
+        {
+            try
+            {
+                if (entry.Field2 != 0) continue;
+                int offset = checked((int)entry.Field1);
+                PdfIndirectObject indirect = new PdfObjectParser(source, offset,
+                    allowDuplicateDictionaryKeys: true)
+                { ShareOwnedStreamData = true }.ParseIndirectObject();
+                if (indirect.Value is not PdfStream stream
+                    || !stream.Dictionary.TryGetValue(TypeName, out PdfObject type)
+                    || type is not PdfName name || name.ValueAsLatin1() != "ObjStm"
+                    || !stream.Dictionary.TryGetValue(new PdfName("N"u8), out PdfObject countValue)
+                    || countValue is not PdfInteger { Value: >= 0 and <= PdfDocument.MaximumObjectsPerObjectStream } count
+                    || count.Value > remainingHeaders
+                    || !stream.Dictionary.TryGetValue(new PdfName("First"u8), out PdfObject firstValue)
+                    || firstValue is not PdfInteger { Value: >= 0 and <= int.MaxValue } first)
+                    continue;
+
+                byte[] decoded = PdfStreamDecoder.DecodeWithCompatibilityRecovery(stream);
+                if (first.Value > decoded.Length) continue;
+                var headers = PdfDocument.ReadObjectHeaders(decoded, (int)count.Value, (int)first.Value, offset);
+                var numbers = new HashSet<int>();
+                foreach (var member in headers)
+                    if (member.ObjectNumber == entry.ObjectNumber || !numbers.Add(member.ObjectNumber))
+                        throw new PdfSyntaxException("The recovered object stream repeats an object number", offset);
+                if (numbers.Count(number => !entries.ContainsKey(number))
+                    > PdfCrossReferenceReader.MaximumEntriesPerSection - entries.Count)
+                    throw new PdfSyntaxException("The rebuilt cross-reference entry limit was exceeded", offset);
+
+                var registered = new HashSet<(int ObjectNumber, int Index)>();
+                for (int index = 0; index < headers.Count; index++)
+                {
+                    int number = headers[index].ObjectNumber;
+                    registered.Add((number, index));
+                    if (offsets.TryGetValue(number, out long newerOffset) && newerOffset > entry.Field1)
+                        continue;
+                    entries[number] = new PdfCrossReferenceEntry(number,
+                        PdfCrossReferenceEntryType.Compressed, entry.ObjectNumber, index);
+                    offsets[number] = entry.Field1;
+                }
+                registrations.Add(entry.ObjectNumber, registered);
+                remainingHeaders -= headers.Count;
+            }
+            catch (Exception error) when (error is PdfSyntaxException or PdfFilterException
+                or FormatException or NotSupportedException or OverflowException)
+            {
+                // Unreadable members stay unresolved; other recoverable streams remain usable.
+            }
+        }
+        return registrations;
+    }
+
+    private static PdfCrossReferenceTable ReadChain(
+        ReadOnlyMemory<byte> source, bool compatibilityRecovery)
+    {
+        PdfHeader header = compatibilityRecovery
+            ? PdfHeader.ParseWithCompatibilityRecovery(source.Span)
+            : PdfHeader.Parse(source.Span);
+        PdfStartXref startXref;
+        PdfCrossReferenceSection? recoveredFinalSection = null;
+        try
+        {
+            startXref = PdfStartXref.Find(
+                source.Span, allowPastEndOffset: compatibilityRecovery);
+            if (compatibilityRecovery && startXref.Offset == 0
+                && !source.Span.StartsWith("xref"u8))
+            {
+                recoveredFinalSection = RecoverFinalSection(source);
+                startXref = new PdfStartXref(
+                    recoveredFinalSection.Offset,
+                    ClampOffset(recoveredFinalSection.Offset));
+            }
+        }
+        catch (PdfSyntaxException) when (compatibilityRecovery)
+        {
+            recoveredFinalSection = RecoverFinalSection(source);
+            startXref = new PdfStartXref(
+                recoveredFinalSection.Offset,
+                ClampOffset(recoveredFinalSection.Offset));
+        }
         LinearizationInfo? linearization = ReadLinearizationInfo(source, header);
         var revisions = new List<Revision>();
         var visitedOffsets = new HashSet<long>();
@@ -138,20 +403,37 @@ public sealed class PdfCrossReferenceTable : IReadOnlyDictionary<int, PdfCrossRe
             if (!visitedOffsets.Add(currentOffset.Value))
                 throw new PdfSyntaxException("The cross-reference revision chain contains a cycle", (int)currentOffset.Value);
 
-            PdfCrossReferenceSection primary = PdfCrossReferenceReader.ReadSection(
-                source, currentOffset.Value, compatibilityRecovery);
-            if (primary.PreviousOffset > currentOffset.Value
+            PdfCrossReferenceSection primary = recoveredFinalSection
+                ?? PdfCrossReferenceReader.ReadSection(
+                    source, currentOffset.Value, compatibilityRecovery);
+            recoveredFinalSection = null;
+            long? previousOffset = primary.PreviousOffset;
+            if (compatibilityRecovery
+                && (previousOffset == 0 && currentOffset.Value != 0
+                    || previousOffset >= source.Length))
+                previousOffset = null;
+            if (previousOffset > currentOffset.Value
+                && !compatibilityRecovery
                 && !IsLinearizedForwardPrevious(primary, linearization))
                 throw new PdfSyntaxException(
                     "Trailer /Prev must point to an earlier cross-reference section",
-                    ClampOffset(primary.PreviousOffset.Value));
+                    ClampOffset(previousOffset.Value));
             PdfCrossReferenceSection? hybrid = null;
             if (primary.HybridStreamOffset.HasValue)
             {
                 long hybridOffset = primary.HybridStreamOffset.Value;
                 if (!visitedOffsets.Add(hybridOffset))
-                    throw new PdfSyntaxException("The hybrid cross-reference chain reuses an offset", (int)hybridOffset);
+                {
+                    if (!compatibilityRecovery)
+                        throw new PdfSyntaxException(
+                            "The hybrid cross-reference chain reuses an offset",
+                            (int)hybridOffset);
+                    revisions.Add(new Revision(primary, null));
+                    currentOffset = previousOffset;
+                    continue;
+                }
                 if (hybridOffset > currentOffset.Value
+                    && !compatibilityRecovery
                     && !IsLinearizedForwardHybrid(primary, linearization))
                     throw new PdfSyntaxException(
                         "Trailer /XRefStm must point to an earlier cross-reference stream",
@@ -167,13 +449,16 @@ public sealed class PdfCrossReferenceTable : IReadOnlyDictionary<int, PdfCrossRe
             }
 
             revisions.Add(new Revision(primary, hybrid));
-            currentOffset = primary.PreviousOffset;
+            currentOffset = previousOffset;
         }
 
-        ValidateRevisionSizes(revisions, startXref.Offset);
-        ValidateRevisionGenerations(revisions, startXref.Offset, linearization);
-        ValidatePermanentIdentifiers(revisions, startXref.Offset);
-        ValidateEncryptionIntroduction(revisions, startXref.Offset);
+        if (!compatibilityRecovery)
+        {
+            ValidateRevisionSizes(revisions, startXref.Offset);
+            ValidateRevisionGenerations(revisions, startXref.Offset, linearization);
+            ValidatePermanentIdentifiers(revisions, startXref.Offset);
+            ValidateEncryptionIntroduction(revisions, startXref.Offset);
+        }
 
         var entries = new Dictionary<int, PdfCrossReferenceEntry>();
         foreach (Revision revision in revisions)
@@ -184,13 +469,155 @@ public sealed class PdfCrossReferenceTable : IReadOnlyDictionary<int, PdfCrossRe
                 AddNewest(entries, revision.Hybrid.Values);
             AddNewest(entries, revision.Primary.Values);
         }
+        Dictionary<int, HashSet<(int ObjectNumber, int Index)>>? recoveredHeaders = null;
+        if (compatibilityRecovery && !entries.Values.Any(entry =>
+                entry.Type is PdfCrossReferenceEntryType.InUse
+                    or PdfCrossReferenceEntryType.Compressed))
+        {
+            RebuildEntries(source, header.Offset, startXref.MarkerOffset, entries);
+            recoveredHeaders = RecoverObjectStreamEntries(source, entries);
+        }
         if (!entries.TryGetValue(0, out PdfCrossReferenceEntry objectZero)
             || objectZero.Type != PdfCrossReferenceEntryType.Free)
             entries[0] = new PdfCrossReferenceEntry(
                 0, PdfCrossReferenceEntryType.Free, 0, 65_535);
         ValidateFreeList(entries, startXref.Offset);
 
-        return new PdfCrossReferenceTable(header, startXref, revisions, entries);
+        if (compatibilityRecovery && !revisions.Any(revision =>
+                revision.Primary.Trailer.ContainsKey(RootName)
+                || revision.Hybrid?.Trailer.ContainsKey(RootName) == true))
+        {
+            try
+            {
+                return ReconstructFromScan(source,
+                    new PdfSyntaxException("The recovered cross-reference chain has no catalog root", 0));
+            }
+            catch (PdfSyntaxException)
+            {
+                // A partial cross-reference table remains useful even without a recoverable catalog.
+            }
+        }
+
+        var table = new PdfCrossReferenceTable(header, startXref, revisions, entries);
+        if (recoveredHeaders is not null)
+            foreach (var pair in recoveredHeaders)
+                table._recoveredHeaders.Add(pair.Key, pair.Value);
+        return table;
+    }
+
+    private static PdfCrossReferenceSection RecoverFinalSection(
+        ReadOnlyMemory<byte> source)
+    {
+        ReadOnlySpan<byte> bytes = source.Span;
+        int searchEnd = bytes.Length;
+        while (TryFindFinalKeyword(bytes, "xref"u8, ref searchEnd, out int candidate))
+        {
+            try
+            {
+                return PdfCrossReferenceReader.ReadSection(
+                    source, candidate, compatibilityRecovery: true);
+            }
+            catch (PdfSyntaxException)
+            {
+            }
+        }
+
+        searchEnd = bytes.Length;
+        if (TryFindFinalKeyword(bytes, "trailer"u8, ref searchEnd, out int trailerOffset))
+        {
+            var tokenizer = new PdfTokenizer(source, trailerOffset);
+            PdfToken token = tokenizer.Read();
+            if (token.Kind == PdfTokenKind.Keyword)
+            {
+                var parser = new PdfObjectParser(source, tokenizer.Position,
+                    allowDuplicateDictionaryKeys: true);
+                if (parser.ParseObject() is PdfDictionary trailer)
+                    return new PdfCrossReferenceSection(trailerOffset, [], trailer,
+                        isStream: false, compatibilityRecovery: true);
+            }
+        }
+        throw new PdfSyntaxException(
+            "The PDF does not contain recoverable final cross-reference data", bytes.Length);
+    }
+
+    private static bool TryFindFinalKeyword(ReadOnlySpan<byte> source,
+        ReadOnlySpan<byte> marker, ref int searchEnd, out int offset)
+    {
+        while (searchEnd >= marker.Length)
+        {
+            int candidate = source[..searchEnd].LastIndexOf(marker);
+            if (candidate < 0) break;
+            searchEnd = candidate;
+            int after = candidate + marker.Length;
+            bool delimited = (candidate == 0 || IsRecoveryBoundary(source[candidate - 1]))
+                && (after == source.Length || IsRecoveryBoundary(source[after]));
+            int lineStart = candidate;
+            while (lineStart > 0
+                && source[lineStart - 1] is not ((byte)'\r') and not ((byte)'\n'))
+                lineStart--;
+            if (delimited && !source[lineStart..candidate].Contains((byte)'%'))
+            {
+                offset = candidate;
+                return true;
+            }
+        }
+        offset = -1;
+        return false;
+    }
+
+    private static bool IsRecoveryBoundary(byte value) =>
+        value is 0 or 9 or 10 or 12 or 13 or 32
+            or (byte)'(' or (byte)')' or (byte)'<' or (byte)'>'
+            or (byte)'[' or (byte)']' or (byte)'{' or (byte)'}'
+            or (byte)'/' or (byte)'%';
+
+    private static void RebuildEntries(ReadOnlyMemory<byte> source, int start, int end,
+        Dictionary<int, PdfCrossReferenceEntry> entries)
+    {
+        ReadOnlySpan<byte> bytes = source.Span;
+        int position = Math.Clamp(start, 0, bytes.Length);
+        int limit = Math.Clamp(end, position, bytes.Length);
+        while (position < limit)
+        {
+            int candidate = position;
+            while (candidate < limit && bytes[candidate] is (byte)' ' or (byte)'\t')
+                candidate++;
+            if (candidate < limit && bytes[candidate] is >= (byte)'1' and <= (byte)'9')
+            {
+                PdfIndirectObject? indirect = null;
+                int objectEnd = 0;
+                try
+                {
+                    var parser = new PdfObjectParser(source, candidate,
+                        allowDuplicateDictionaryKeys: true) { ShareOwnedStreamData = true };
+                    indirect = parser.ParseIndirectObject(out objectEnd);
+                }
+                catch (Exception error) when (error is PdfSyntaxException
+                    or FormatException or NotSupportedException or OverflowException)
+                {
+                }
+                if (indirect is not null && indirect.Offset == candidate
+                    && indirect.ObjectNumber > 0 && objectEnd > candidate
+                    && objectEnd <= limit)
+                {
+                    if (!entries.ContainsKey(indirect.ObjectNumber)
+                        && entries.Count >= PdfCrossReferenceReader.MaximumEntriesPerSection)
+                        throw new PdfSyntaxException(
+                            "The rebuilt cross-reference entry limit was exceeded", candidate);
+                    entries[indirect.ObjectNumber] = new PdfCrossReferenceEntry(
+                        indirect.ObjectNumber, PdfCrossReferenceEntryType.InUse,
+                        candidate, indirect.Generation);
+                    position = objectEnd;
+                    continue;
+                }
+            }
+            int lineEnd = bytes[position..limit].IndexOfAny((byte)'\r', (byte)'\n');
+            if (lineEnd < 0) break;
+            position += lineEnd + 1;
+            if (position < limit && bytes[position - 1] == (byte)'\r'
+                && bytes[position] == (byte)'\n')
+                position++;
+        }
     }
 
     private static LinearizationInfo? ReadLinearizationInfo(

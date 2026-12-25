@@ -192,3 +192,36 @@ fork 自有 commit：`f2bc1a7` CJK 與 Edge 相容、`781558a` 發佈 workflow�
 - 原專案用 1.9 頁面繪製器比對畫面的測試，改寫為直接檢查外觀串流與檔案內容；拿掉修正時這些測試會失敗。
 - 未挑入：`fda9a131` (本分支的解析器不會走到那段修復)、`1e883988` (本分支沒有註解面板)、`065c7014` 的 Office 轉檔部分 (本分支沒有 Word/Excel 轉 PDF)、`8d8c5792` 的存檔失敗清理 (本分支的存檔流程沒有對應程式)。
 - 影響：內網網站的 PDF，以及只能透過 proxy 上網的環境，無法再用 `killerpdf://` 連結開啟。
+
+## 引擎換成原專案 v2.0.1 (2026-12-25，未發佈)
+
+`engine/` 整個換成原專案 v2.0.1 的內容，取代原本 1.8.91 的引擎加逐項挑入。介面、辦公工具列與 PDFium 顯示都沒有動。
+
+換引擎的原因：挑入單一修正越來越難，多半要手動改寫。本分支對引擎的自有修改只有 3 處，整個替換再補回比較省工。
+
+### 本分支對引擎的修改
+
+程式裡都標了 `Fork:`，對應的測試放在 `engine/KillerPdf.Engine.Tests/Fork/`。
+
+| 位置 | 修改 | 測試 |
+|---|---|---|
+| `Signing/PdfDetachedSignatureWriter.cs`、`Signing/PdfSignatureOptions.cs` | 可見簽章的文字可指定內嵌字型，中文不會變成問號 | `SignatureAppearanceFontTests` |
+| `Authoring/PdfEmbeddedTrueTypeFontFactory.cs` | 字型有用到自訂編碼對照表時，依內容命名，避免 Adobe Reader 顯示方框 | `EncodingMapNameTests`，另改原專案 `PdfEmbeddedTrueTypeFontFactoryTests` 的一個斷言 |
+| `Documents/PdfFormWidgetReader.cs` | 表單對齊 `/Q` 格式錯誤時當作靠左或取最接近的值，不讓整頁欄位失敗 | `FormAlignmentTests` |
+
+`TaiwanCalendarDateTests` 沒有對應的修改，只確認民國曆設定下日期仍以西元寫入。
+
+專案檔的差異：
+
+- `KillerPdf.Engine.csproj`：版本號跟著 App。排除 `Documents/PdfOnnxOcrRuntime.cs`，因此不需要 OnnxRuntime 與 System.Numerics.Tensors。Pkcs 沿用 9.0.21。
+- `KillerPdf.Engine.Tests.csproj`：測試套件沿用本分支的版本。排除 6 個需要 CoreJ2K 或 OnnxRuntime 的測試檔。
+- `third_party/OpenJPEG` 只放 win-x64 的 `openjp2.dll` 與授權文件。
+
+### 下次升級引擎的步驟
+
+1. 用原專案的標籤覆蓋 `engine/` 與 `third_party/OpenJPEG` 的上述檔案，保留 `engine/KillerPdf.Engine.Tests/Fork/`。
+2. 補回上表 3 處修改和 2 個專案檔的差異。
+3. 建置，依錯誤調整 App。跑引擎與 App 的全部測試。
+4. 打包可攜版。payload 清單有差異時，更新 `build/payload-files.txt`。
+
+不必每版都跟，有需要的修正或功能時再升級。

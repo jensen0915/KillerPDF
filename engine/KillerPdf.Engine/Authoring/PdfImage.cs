@@ -7,7 +7,9 @@ public sealed class PdfImage
 {
     private PdfImage(
         int width, int height, int bitsPerComponent, PdfImageColorSpace colorSpace,
-        string filter, byte[] data, bool invertComponents, PdfImage? softMask = null)
+        string filter, byte[] data, bool invertComponents,
+        int pngPredictorColors = 0, PdfImage? softMask = null,
+        PdfCalGrayColorSpace? calibratedGray = null)
     {
         Width = width;
         Height = height;
@@ -16,7 +18,9 @@ public sealed class PdfImage
         Filter = filter;
         Data = data;
         InvertComponents = invertComponents;
+        PngPredictorColors = pngPredictorColors;
         SoftMask = softMask;
+        CalibratedGray = calibratedGray;
     }
 
     /// <summary>Gets the image width in pixels.</summary>
@@ -25,12 +29,31 @@ public sealed class PdfImage
     public int Height { get; }
     /// <summary>Gets the number of bits used for each color component.</summary>
     public int BitsPerComponent { get; }
-    /// <summary>Gets the device color space used by the image samples.</summary>
+    /// <summary>Gets the component layout used by the image samples.</summary>
     public PdfImageColorSpace ColorSpace { get; }
+    /// <summary>Gets the optional calibrated grayscale definition.</summary>
+    public PdfCalGrayColorSpace? CalibratedGray { get; }
+
+    /// <summary>Compresses 8-bit calibrated grayscale samples with the PDF Flate filter.</summary>
+    public static PdfImage FromCalibratedGray(
+        int width, int height, ReadOnlySpan<byte> pixels, PdfCalGrayColorSpace colorSpace,
+        CompressionLevel compressionLevel = CompressionLevel.Optimal)
+    {
+        ArgumentNullException.ThrowIfNull(colorSpace);
+        ValidateDimensions(width, height);
+        int required = RequiredBytes(width, height, 1);
+        if (pixels.Length != required)
+            throw new ArgumentException(
+                $"A {width} by {height} grayscale image requires {required} bytes.",
+                nameof(pixels));
+        return FromInterleaved(width, height, pixels, PdfImageColorSpace.Gray,
+            compressionLevel, colorSpace);
+    }
     /// <summary>Gets the encoded image payload.</summary>
     public ReadOnlyMemory<byte> Data { get; }
     internal string Filter { get; }
     internal bool InvertComponents { get; }
+    internal int PngPredictorColors { get; }
     internal PdfImage? SoftMask { get; }
 
     /// <summary>Wraps a JPEG without recompressing its pixels.</summary>
@@ -168,11 +191,28 @@ public sealed class PdfImage
         int required = RequiredBytes(width, height, 3);
         if (pixels.Length != required)
             throw new ArgumentException($"An {width} by {height} RGB image requires {required} bytes.", nameof(pixels));
+        return FromInterleaved(width, height, pixels.Span, PdfImageColorSpace.Rgb,
+            compressionLevel);
+    }
+
+    /// <summary>
+    /// Compresses 8-bit RGB pixels as <see cref="FromRgb"/> does with its adaptive PNG predictor, streaming each
+    /// predicted row into one Flate stream. A page-size photo then holds only its pixels and the compressed image,
+    /// not the predicted copy and a second, unpredicted compression beside them. A canceled token stops the encode
+    /// within one band of rows.
+    /// </summary>
+    internal static PdfImage FromRgbRows(int width, int height, ReadOnlySpan<byte> pixels,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateDimensions(width, height);
+        int required = RequiredBytes(width, height, 3);
+        if (pixels.Length != required)
+            throw new ArgumentException($"An {width} by {height} RGB image requires {required} bytes.", nameof(pixels));
         using var output = new MemoryStream();
-        using (var zlib = new ZLibStream(output, compressionLevel, leaveOpen: true))
-            zlib.Write(pixels.Span);
-        return new PdfImage(width, height, 8, PdfImageColorSpace.Rgb,
-            "FlateDecode", output.ToArray(), invertComponents: false);
+        using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
+            PdfPngPredictorEncoder.EncodeTo(zlib, width, height, 3, pixels, cancellationToken);
+        return new PdfImage(width, height, 8, PdfImageColorSpace.Rgb, "FlateDecode", output.ToArray(),
+            invertComponents: false, pngPredictorColors: 3);
     }
 
     /// <summary>Compresses 8-bit grayscale pixels with the PDF Flate filter.</summary>
@@ -186,14 +226,20 @@ public sealed class PdfImage
             throw new ArgumentException(
                 $"A {width} by {height} grayscale image requires {required} bytes.",
                 nameof(pixels));
-        return FromInterleaved(width, height, pixels, PdfImageColorSpace.Gray,
+        return FromInterleaved(width, height, pixels.Span, PdfImageColorSpace.Gray,
             compressionLevel);
     }
 
     /// <summary>Packs black-and-white samples into a one-bit grayscale image.</summary>
+    /// <param name="width">The image width in pixels.</param>
+    /// <param name="height">The image height in pixels.</param>
+    /// <param name="pixels">One sample per pixel; 128 and above is white.</param>
+    /// <param name="compressionLevel">The Flate compression level.</param>
+    /// <param name="allowJbig2">Also tries lossless JBIG2, which needs a PDF 1.4 reader, and
+    /// keeps whichever encoding is smallest.</param>
     public static PdfImage FromBitonal(
         int width, int height, ReadOnlyMemory<byte> pixels,
-        CompressionLevel compressionLevel = CompressionLevel.Optimal)
+        CompressionLevel compressionLevel = CompressionLevel.Optimal, bool allowJbig2 = false)
     {
         ValidateDimensions(width, height);
         int required = RequiredBytes(width, height, 1);
@@ -215,8 +261,20 @@ public sealed class PdfImage
         using var output = new MemoryStream();
         using (var zlib = new ZLibStream(output, compressionLevel, leaveOpen: true))
             zlib.Write(packed);
+        byte[] flate = output.ToArray();
+        byte[] ccitt = PdfCcittGroup4Encoder.Encode(width, height, source);
+        if (allowJbig2)
+        {
+            byte[] jbig2 = PdfJbig2GenericEncoder.Encode(width, height, source);
+            if (jbig2.Length < ccitt.Length && jbig2.Length < flate.Length)
+                return new PdfImage(width, height, 1, PdfImageColorSpace.Gray,
+                    "JBIG2Decode", jbig2, invertComponents: false);
+        }
+        if (ccitt.Length < flate.Length)
+            return new PdfImage(width, height, 1, PdfImageColorSpace.Gray,
+                "CCITTFaxDecode", ccitt, invertComponents: false);
         return new PdfImage(width, height, 1, PdfImageColorSpace.Gray,
-            "FlateDecode", output.ToArray(), invertComponents: false);
+            "FlateDecode", flate, invertComponents: false);
     }
 
     /// <summary>Compresses interleaved 8-bit CMYK pixels with the PDF Flate filter.</summary>
@@ -230,7 +288,7 @@ public sealed class PdfImage
             throw new ArgumentException(
                 $"A {width} by {height} CMYK image requires {required} bytes.",
                 nameof(pixels));
-        return FromInterleaved(width, height, pixels, PdfImageColorSpace.Cmyk,
+        return FromInterleaved(width, height, pixels.Span, PdfImageColorSpace.Cmyk,
             compressionLevel);
     }
 
@@ -257,7 +315,8 @@ public sealed class PdfImage
         PdfImage color = FromRgb(width, height, rgb, compressionLevel);
         PdfImage mask = FromGray(width, height, alpha, compressionLevel);
         return new PdfImage(width, height, 8, PdfImageColorSpace.Rgb,
-            color.Filter, color.Data.ToArray(), invertComponents: false, mask);
+            color.Filter, color.Data.ToArray(), invertComponents: false,
+            color.PngPredictorColors, mask);
     }
 
     /// <summary>Compresses interleaved 8-bit grayscale and alpha pixels.</summary>
@@ -283,7 +342,8 @@ public sealed class PdfImage
         PdfImage color = FromGray(width, height, gray, compressionLevel);
         PdfImage mask = FromGray(width, height, alpha, compressionLevel);
         return new PdfImage(width, height, 8, PdfImageColorSpace.Gray,
-            color.Filter, color.Data.ToArray(), invertComponents: false, mask);
+            color.Filter, color.Data.ToArray(), invertComponents: false,
+            color.PngPredictorColors, mask);
     }
 
     /// <summary>Compresses interleaved 8-bit CMYK and alpha pixels.</summary>
@@ -309,18 +369,39 @@ public sealed class PdfImage
         PdfImage color = FromCmyk(width, height, cmyk, compressionLevel);
         PdfImage mask = FromGray(width, height, alpha, compressionLevel);
         return new PdfImage(width, height, 8, PdfImageColorSpace.Cmyk,
-            color.Filter, color.Data.ToArray(), invertComponents: false, mask);
+            color.Filter, color.Data.ToArray(), invertComponents: false,
+            color.PngPredictorColors, mask);
     }
 
     private static PdfImage FromInterleaved(
-        int width, int height, ReadOnlyMemory<byte> pixels,
-        PdfImageColorSpace colorSpace, CompressionLevel compressionLevel)
+        int width, int height, ReadOnlySpan<byte> pixels,
+        PdfImageColorSpace colorSpace, CompressionLevel compressionLevel,
+        PdfCalGrayColorSpace? calibratedGray = null)
+    {
+        int colors = colorSpace switch
+        {
+            PdfImageColorSpace.Gray => 1,
+            PdfImageColorSpace.Rgb => 3,
+            PdfImageColorSpace.Cmyk => 4,
+            _ => throw new ArgumentOutOfRangeException(nameof(colorSpace))
+        };
+        byte[] plain = Compress(pixels, compressionLevel);
+        byte[] predicted = Compress(PdfPngPredictorEncoder.Encode(
+            width, height, colors, pixels), compressionLevel);
+        if (predicted.Length < plain.Length)
+            return new PdfImage(width, height, 8, colorSpace,
+                "FlateDecode", predicted, invertComponents: false, colors,
+                calibratedGray: calibratedGray);
+        return new PdfImage(width, height, 8, colorSpace,
+            "FlateDecode", plain, invertComponents: false, calibratedGray: calibratedGray);
+    }
+
+    private static byte[] Compress(ReadOnlySpan<byte> source, CompressionLevel compressionLevel)
     {
         using var output = new MemoryStream();
         using (var zlib = new ZLibStream(output, compressionLevel, leaveOpen: true))
-            zlib.Write(pixels.Span);
-        return new PdfImage(width, height, 8, colorSpace,
-            "FlateDecode", output.ToArray(), invertComponents: false);
+            zlib.Write(source);
+        return output.ToArray();
     }
 
     private static bool IsSupportedStartOfFrame(byte marker) => marker is
@@ -346,7 +427,7 @@ public sealed class PdfImage
     }
 }
 
-/// <summary>The device color space used by a PDF image.</summary>
+/// <summary>The component layout used by a PDF image.</summary>
 public enum PdfImageColorSpace
 {
     /// <summary>One-component grayscale samples.</summary>

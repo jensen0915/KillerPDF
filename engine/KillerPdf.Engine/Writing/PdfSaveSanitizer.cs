@@ -13,23 +13,29 @@ public static class PdfSaveSanitizer
 
     /// <summary>
     /// Removes an empty or dangling outline root and direct crop boxes that are degenerate or
-    /// outside the effective media box. Returns the original bytes when no repair is required.
+    /// wholly outside the effective media box. Returns the original bytes when no repair is required.
     /// </summary>
     public static byte[] RepairHarmlessArtifacts(PdfDocument document)
     {
+        return CreateRepairPlan(document).Apply();
+    }
+
+    /// <summary>Inspects harmless structural artifacts without changing the document.</summary>
+    public static PdfSaveRepairPlan CreateRepairPlan(PdfDocument document)
+    {
         ArgumentNullException.ThrowIfNull(document);
         PdfPageTree tree = PdfPageTree.Read(document);
-        var update = new PdfIncrementalUpdateBuilder(document);
-        bool changed = false;
+        var changes = new List<PdfSaveRepairChange>();
 
         if (tree.Catalog.TryGetValue(OutlinesName, out PdfObject? outlinesValue))
         {
             PdfObject outlines = Resolve(document, outlinesValue);
             if (outlines is not PdfDictionary dictionary || !dictionary.ContainsKey(FirstName))
             {
-                update.ReplaceObject(tree.CatalogReference.ObjectNumber,
-                    new PdfDictionary(tree.Catalog.Where(entry => !entry.Key.Equals(OutlinesName))));
-                changed = true;
+                changes.Add(new PdfSaveRepairChange(PdfSaveRepairKind.RemoveDanglingOutlines,
+                    tree.CatalogReference.ObjectNumber, null,
+                    "Remove the empty or dangling document outline root.")
+                    { Generation = tree.CatalogReference.Generation });
             }
         }
 
@@ -39,16 +45,38 @@ public static class PdfSaveSanitizer
                 || !TryBox(document, cropValue, out Box crop)) continue;
             if (!page.InheritedValues.TryGetValue(MediaBoxName, out PdfObject? mediaValue)
                 || !TryBox(document, mediaValue, out Box media)) continue;
-            bool invalid = crop.Width < 1 || crop.Height < 1
-                || crop.Left < media.Left - .01 || crop.Bottom < media.Bottom - .01
-                || crop.Right > media.Right + .01 || crop.Top > media.Top + .01;
+            bool invalid = crop.Width <= 0 || crop.Height <= 0
+                || Math.Min(crop.Right, media.Right) <= Math.Max(crop.Left, media.Left)
+                || Math.Min(crop.Top, media.Top) <= Math.Max(crop.Bottom, media.Bottom);
             if (!invalid) continue;
-            update.ReplaceObject(page.Reference.ObjectNumber,
-                new PdfDictionary(page.Dictionary.Where(entry => !entry.Key.Equals(CropBoxName))));
-            changed = true;
+            changes.Add(new PdfSaveRepairChange(PdfSaveRepairKind.RemoveInvalidCropBox,
+                page.Reference.ObjectNumber, page.Index,
+                "Remove a degenerate crop box or one wholly outside the effective media box.")
+                { Generation = page.Reference.Generation });
         }
 
-        return changed ? update.Build() : document.Source.ToArray();
+        return new PdfSaveRepairPlan(document, changes);
+    }
+
+    internal static byte[] ApplyPlan(PdfDocument document, IReadOnlyList<PdfSaveRepairChange> changes)
+    {
+        if (changes.Count == 0) return document.Source.ToArray();
+        var update = new PdfIncrementalUpdateBuilder(document);
+        foreach (PdfSaveRepairChange change in changes)
+        {
+            PdfDictionary dictionary = Resolve(document,
+                new PdfIndirectReference(change.ObjectNumber, change.Generation)) as PdfDictionary
+                ?? throw new InvalidOperationException("A planned repair object is no longer a dictionary.");
+            PdfName removedName = change.Kind switch
+            {
+                PdfSaveRepairKind.RemoveDanglingOutlines => OutlinesName,
+                PdfSaveRepairKind.RemoveInvalidCropBox => CropBoxName,
+                _ => throw new InvalidOperationException("The repair kind is unsupported.")
+            };
+            update.ReplaceObject(change.ObjectNumber,
+                new PdfDictionary(dictionary.Where(entry => !entry.Key.Equals(removedName))));
+        }
+        return update.Build();
     }
 
     private static bool TryBox(PdfDocument document, PdfObject value, out Box box)
@@ -92,4 +120,42 @@ public static class PdfSaveSanitizer
         internal double Width => Right - Left;
         internal double Height => Top - Bottom;
     }
+}
+
+/// <summary>Identifies a nonvisual repair that can be applied before saving.</summary>
+public enum PdfSaveRepairKind
+{
+    /// <summary>Removes an empty or dangling outline root.</summary>
+    RemoveDanglingOutlines,
+    /// <summary>Removes a direct crop box that cannot describe visible page content.</summary>
+    RemoveInvalidCropBox
+}
+
+/// <summary>Describes one proposed save repair.</summary>
+public sealed record PdfSaveRepairChange(
+    PdfSaveRepairKind Kind, int ObjectNumber, int? PageIndex, string Description)
+{
+    /// <summary>Gets the generation of the existing object targeted by this repair.</summary>
+    public int Generation { get; init; }
+}
+
+/// <summary>An immutable, inspectable set of harmless repairs for one open document.</summary>
+public sealed class PdfSaveRepairPlan
+{
+    private readonly PdfDocument _document;
+
+    internal PdfSaveRepairPlan(PdfDocument document, IEnumerable<PdfSaveRepairChange> changes)
+    {
+        _document = document;
+        Changes = Array.AsReadOnly(changes.ToArray());
+    }
+
+    /// <summary>Gets the source byte count before repairs.</summary>
+    public int OriginalSize => _document.Source.Length;
+    /// <summary>Gets the repairs in deterministic application order.</summary>
+    public IReadOnlyList<PdfSaveRepairChange> Changes { get; }
+    /// <summary>Gets whether the plan will change the document.</summary>
+    public bool HasChanges => Changes.Count > 0;
+    /// <summary>Applies exactly the reported repairs.</summary>
+    public byte[] Apply() => PdfSaveSanitizer.ApplyPlan(_document, Changes);
 }

@@ -7,6 +7,7 @@ using KillerPdf.Engine.CrossReference;
 using KillerPdf.Engine.Filters;
 using KillerPdf.Engine.Objects;
 using KillerPdf.Engine.Security;
+using KillerPdf.Engine.Syntax;
 using KillerPdf.Engine.Writing;
 using Xunit;
 
@@ -14,6 +15,60 @@ namespace KillerPdf.Engine.Tests.Security;
 
 public sealed class PdfEncryptionTests
 {
+    [Theory]
+    [InlineData(false, "")]
+    [InlineData(true, "")]
+    [InlineData(false, "user")]
+    [InlineData(true, "user")]
+    public void StreamOpenAuthenticatesWithoutTakingOwnershipOfSource(bool recovery, string password)
+    {
+        byte[] bytes = new PdfDocumentBuilder()
+            .SetPasswordEncryption(new PdfPasswordEncryptionOptions
+            {
+                UserPassword = password,
+                OwnerPassword = "owner"
+            })
+            .AddBlankPage().Build();
+        using var source = new MemoryStream(bytes);
+        Assert.ThrowsAny<CryptographicException>(() => Open("wrong"));
+        Assert.True(source.CanRead);
+        source.Position = 0;
+        PdfDocument document = Open(password);
+        Assert.True(document.IsDecrypted);
+        Assert.True(source.CanRead);
+        Array.Clear(bytes);
+        Assert.Single(PdfPageInformation.Read(document));
+
+        PdfDocument Open(string candidate) => recovery
+            ? PdfDocument.OpenWithCompatibilityRecovery(source, candidate)
+            : PdfDocument.Open(source, candidate);
+    }
+
+    [Fact]
+    public void RecoveryReadsIvOnlyAesValuesAsEmptyWithoutRelaxingWrites()
+    {
+        var (writer, dictionary) = PdfStandardSecurityHandler.CreateModernPassword(
+            new PdfPasswordEncryptionOptions { UserPassword = "user", OwnerPassword = "owner" });
+        var strict = PdfStandardSecurityHandler.Create(dictionary, "user", ReadOnlyMemory<byte>.Empty);
+        var recovery = PdfStandardSecurityHandler.Create(dictionary, "user", ReadOnlyMemory<byte>.Empty, true);
+        var stream = new PdfStream(new PdfDictionary([]), new byte[16]);
+        Assert.Throws<CryptographicException>(() => strict.Decrypt(stream, 1, 0));
+        Assert.Empty(Assert.IsType<PdfStream>(recovery.Decrypt(stream, 1, 0)).EncodedData.ToArray());
+        Assert.Empty(Assert.IsType<PdfString>(recovery.Decrypt(
+            new PdfString(new byte[16], PdfStringForm.Hexadecimal), 1, 0)).Bytes.ToArray());
+        Assert.Throws<CryptographicException>(() => strict.Decrypt(
+            new PdfString(new byte[16], PdfStringForm.Hexadecimal), 1, 0));
+        foreach (int length in new[] { 0, 1, 15, 17, 31, 33 })
+            Assert.Throws<CryptographicException>(() => recovery.Decrypt(
+                new PdfStream(new PdfDictionary([]), new byte[length]), 1, 0));
+        PdfStream encrypted = Assert.IsType<PdfStream>(writer.Encrypt(
+            new PdfStream(new PdfDictionary([]), []), 1, 0));
+        Assert.Equal(32, encrypted.EncodedData.Length);
+        Assert.Empty(Assert.IsType<PdfStream>(strict.Decrypt(encrypted, 1, 0)).EncodedData.ToArray());
+        Assert.ThrowsAny<CryptographicException>(() => PdfStandardSecurityHandler.Create(
+            dictionary, "wrong", ReadOnlyMemory<byte>.Empty, true));
+    }
+
     [Fact]
     public void IncrementalEncryption_ResolvesIndirectMetadataTypeBeforeApplyingExemption()
     {
@@ -419,6 +474,187 @@ public sealed class PdfEncryptionTests
             PdfDocument.Open(Revision6Fixture(), "wrong-password"));
     }
 
+    [Theory]
+    [InlineData("gcm-user")]
+    [InlineData("gcm-owner")]
+    public void AuthoredRevision7AesGcmDocumentRoundTrips(string password)
+    {
+        byte[] source = new PdfDocumentBuilder()
+            .SetPasswordEncryption(new PdfPasswordEncryptionOptions
+            {
+                UserPassword = "gcm-user",
+                OwnerPassword = "gcm-owner",
+                Algorithm = PdfPasswordEncryptionAlgorithm.Aes256Gcm
+            })
+            .AddPage(300, 400, new PdfContentStreamBuilder().BeginText()
+                .SetFont(PdfStandardFont.Helvetica, 12).MoveText(20, 30)
+                .ShowLatin1Text("authenticated content").EndText())
+            .Build();
+
+        PdfDocument document = PdfDocument.Open(source, password);
+
+        Assert.True(document.IsDecrypted);
+        Assert.Equal("authenticated content",
+            new PdfPageContentReader(document).Read(0).Text);
+        PdfDictionary encryption = Assert.IsType<PdfDictionary>(document.Resolve(
+            Assert.IsType<PdfIndirectReference>(
+                document.Trailer[new PdfName("Encrypt"u8)])));
+        Assert.Equal(6, Assert.IsType<PdfInteger>(encryption[new PdfName("V"u8)]).Value);
+        Assert.Equal(7, Assert.IsType<PdfInteger>(encryption[new PdfName("R"u8)]).Value);
+    }
+
+    [Fact]
+    public void AesGcmAuthenticationRejectsChangedCiphertext()
+    {
+        byte[] source = new PdfDocumentBuilder()
+            .SetPasswordEncryption(new PdfPasswordEncryptionOptions
+            {
+                UserPassword = "gcm-user",
+                OwnerPassword = "gcm-owner",
+                Algorithm = PdfPasswordEncryptionAlgorithm.Aes256Gcm
+            })
+            .AddPage(300, 400, new PdfContentStreamBuilder()
+                .MoveTo(10, 10).LineTo(20, 20).Stroke())
+            .Build();
+        PdfDocument raw = PdfDocument.Open(source);
+        PdfDictionary catalog = Assert.IsType<PdfDictionary>(raw.Resolve(
+            Assert.IsType<PdfIndirectReference>(raw.Trailer[new PdfName("Root"u8)])));
+        PdfIndirectReference pagesReference = Assert.IsType<PdfIndirectReference>(
+            catalog[new PdfName("Pages"u8)]);
+        PdfDictionary pages = Assert.IsType<PdfDictionary>(raw.Resolve(pagesReference));
+        PdfIndirectReference pageReference = Assert.IsType<PdfIndirectReference>(
+            Assert.IsType<PdfArray>(pages[new PdfName("Kids"u8)])[0]);
+        PdfDictionary page = Assert.IsType<PdfDictionary>(raw.Resolve(pageReference));
+        PdfIndirectReference contentsReference = Assert.IsType<PdfIndirectReference>(
+            page[new PdfName("Contents"u8)]);
+        PdfStream encryptedContents = Assert.IsType<PdfStream>(raw.Resolve(contentsReference));
+        int streamOffset = source.AsSpan().IndexOf(encryptedContents.EncodedData.Span);
+        Assert.True(streamOffset >= 0);
+        byte[] tampered = [.. source];
+        tampered[streamOffset + encryptedContents.EncodedData.Length - 1] ^= 1;
+
+        PdfDocument reopened = PdfDocument.Open(tampered, "gcm-owner");
+        Assert.ThrowsAny<CryptographicException>(() => reopened.Resolve(contentsReference));
+    }
+
+    [Theory]
+    [InlineData("user")]
+    [InlineData("owner")]
+    public void OpenWithCompatibilityRecovery_IgnoresTrailingRevision6PasswordRecordBytes(
+        string password)
+    {
+        (PdfDocument document, PdfIndirectReference encryptionReference,
+            PdfDictionary encryption, _, _) = AuthoredEncryptionDictionary();
+        var recoveredEncryption = new PdfDictionary(encryption.Select(entry =>
+            entry.Key.Equals(new PdfName("O"u8)) || entry.Key.Equals(new PdfName("U"u8))
+                ? new KeyValuePair<PdfName, PdfObject>(entry.Key,
+                    new PdfString(
+                        [.. Assert.IsType<PdfString>(entry.Value).Bytes.Span, 1, 2, 3],
+                        PdfStringForm.Hexadecimal))
+                : entry));
+        byte[] source = new PdfIncrementalUpdateBuilder(document)
+            .ReplaceObject(encryptionReference.ObjectNumber, recoveredEncryption)
+            .Build();
+
+        Assert.Throws<InvalidOperationException>(() => PdfDocument.Open(source, password));
+        PdfDocument reopened = PdfDocument.OpenWithCompatibilityRecovery(source, password);
+
+        Assert.True(reopened.IsDecrypted);
+        Assert.NotEqual(PdfPasswordAuthenticationRole.None,
+            reopened.PasswordAuthenticationRole);
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecovery_AcceptsUnsignedPermissionInteger()
+    {
+        PdfDocument document = PdfDocument.Open(Revision4Fixture(), "owner-password");
+        PdfIndirectReference encryptionReference = Assert.IsType<PdfIndirectReference>(
+            document.Trailer[new PdfName("Encrypt"u8)]);
+        PdfDictionary encryption = Assert.IsType<PdfDictionary>(
+            document.Resolve(encryptionReference));
+        var recoveredEncryption = new PdfDictionary(encryption.Select(entry =>
+            entry.Key.Equals(new PdfName("P"u8))
+                ? new KeyValuePair<PdfName, PdfObject>(entry.Key,
+                    new PdfInteger(uint.MaxValue - 3L))
+                : entry));
+        byte[] source = new PdfIncrementalUpdateBuilder(document)
+            .ReplaceObject(encryptionReference.ObjectNumber, recoveredEncryption)
+            .Build();
+
+        Assert.Throws<OverflowException>(() =>
+            PdfDocument.Open(source, "owner-password"));
+        PdfDocument reopened = PdfDocument.OpenWithCompatibilityRecovery(
+            source, "owner-password");
+
+        Assert.True(reopened.IsDecrypted);
+        Assert.Equal(PdfPasswordAuthenticationRole.Owner,
+            reopened.PasswordAuthenticationRole);
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecovery_AcceptsShortRevision4UserRecord()
+    {
+        PdfDocument document = PdfDocument.Open(Revision4Fixture(), "owner-password");
+        PdfIndirectReference encryptionReference = Assert.IsType<PdfIndirectReference>(
+            document.Trailer[new PdfName("Encrypt"u8)]);
+        PdfDictionary encryption = Assert.IsType<PdfDictionary>(
+            document.Resolve(encryptionReference));
+        var recoveredEncryption = new PdfDictionary(encryption.Select(entry =>
+            entry.Key.Equals(new PdfName("U"u8))
+                ? new KeyValuePair<PdfName, PdfObject>(entry.Key,
+                    new PdfString(Assert.IsType<PdfString>(entry.Value).Bytes.Span[..16],
+                        PdfStringForm.Hexadecimal))
+                : entry));
+        byte[] source = new PdfIncrementalUpdateBuilder(document)
+            .ReplaceObject(encryptionReference.ObjectNumber, recoveredEncryption)
+            .Build();
+
+        Assert.Throws<InvalidOperationException>(() =>
+            PdfDocument.Open(source, "owner-password"));
+        Assert.True(PdfDocument.OpenWithCompatibilityRecovery(
+            source, "owner-password").IsDecrypted);
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecovery_AcceptsMisspelledLegacyKeyLength()
+    {
+        PdfDocument document = PdfDocument.Open(Revision4Fixture(), "owner-password");
+        PdfIndirectReference encryptionReference = Assert.IsType<PdfIndirectReference>(
+            document.Trailer[new PdfName("Encrypt"u8)]);
+        PdfDictionary encryption = Assert.IsType<PdfDictionary>(
+            document.Resolve(encryptionReference));
+        var recoveredEncryption = new PdfDictionary(encryption.Select(entry =>
+            entry.Key.Equals(new PdfName("Length"u8))
+                ? new KeyValuePair<PdfName, PdfObject>(new PdfName("Wength"u8), entry.Value)
+                : entry));
+        byte[] source = new PdfIncrementalUpdateBuilder(document)
+            .ReplaceObject(encryptionReference.ObjectNumber, recoveredEncryption)
+            .Build();
+
+        Assert.ThrowsAny<CryptographicException>(() =>
+            PdfDocument.Open(source, "owner-password"));
+        Assert.True(PdfDocument.OpenWithCompatibilityRecovery(
+            source, "owner-password").IsDecrypted);
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecovery_AcceptsDirectEncryptionDictionary()
+    {
+        string source = Encoding.Latin1.GetString(Revision6Fixture());
+        int objectStart = source.IndexOf("5 0 obj\n", StringComparison.Ordinal);
+        int dictionaryStart = source.IndexOf("<<", objectStart, StringComparison.Ordinal);
+        int dictionaryEnd = source.IndexOf("\nendobj", dictionaryStart, StringComparison.Ordinal);
+        string encryption = source[dictionaryStart..dictionaryEnd];
+        source = source.Replace("/Encrypt 5 0 R", $"/Encrypt {encryption}",
+            StringComparison.Ordinal);
+        byte[] bytes = Encoding.Latin1.GetBytes(source);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            PdfDocument.Open(bytes, "owner-password"));
+        Assert.True(PdfDocument.OpenWithCompatibilityRecovery(
+            bytes, "owner-password").IsDecrypted);
+    }
+
     [Fact]
     public void Open_ResolvesMultiHopEncryptionDictionaryReferences()
     {
@@ -662,6 +898,30 @@ public sealed class PdfEncryptionTests
     }
 
     [Fact]
+    public void CompatibilityKeepsCleartextXmpThatTheFileDeclaresEncrypted()
+    {
+        const string xmp = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta/>";
+        byte[] fixture = Revision4Fixture();
+        string text = Encoding.Latin1.GetString(fixture);
+        System.Text.RegularExpressions.Match trailer = System.Text.RegularExpressions.Regex.Match(text,
+            @"trailer\s*<<(.*)>>\s*startxref\s*(\d+)", System.Text.RegularExpressions.RegexOptions.Singleline
+                | System.Text.RegularExpressions.RegexOptions.RightToLeft);
+        Assert.True(trailer.Success);
+        string entries = System.Text.RegularExpressions.Regex.Replace(
+            trailer.Groups[1].Value, @"/(Size|Prev)\s+\d+", "");
+        string body = $"99 0 obj\n<</Length {xmp.Length}/Subtype/XML/Type/Metadata>>stream\n{xmp}\nendstream\nendobj\n";
+        int xref = fixture.Length + body.Length;
+        byte[] appended = [.. fixture, .. Encoding.Latin1.GetBytes(body + "xref\n99 1\n"
+            + $"{fixture.Length:D10} 00000 n \ntrailer\n<<{entries}/Size 100/Prev {trailer.Groups[2].Value}>>\n"
+            + $"startxref\n{xref}\n%%EOF\n")];
+
+        PdfDocument document = PdfDocument.OpenWithCompatibilityRecovery(appended, "user-password");
+
+        PdfStream metadata = Assert.IsType<PdfStream>(document.Resolve(99));
+        Assert.Equal(xmp, Encoding.ASCII.GetString(metadata.EncodedData.Span));
+    }
+
+    [Fact]
     public void Open_RejectsNonBooleanLegacyEncryptMetadataValue()
     {
         PdfDocument document = PdfDocument.Open(Revision4Fixture(), "owner-password");
@@ -861,6 +1121,25 @@ public sealed class PdfEncryptionTests
 
         Assert.True(document.IsEncrypted);
         Assert.False(document.IsDecrypted);
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecovery_AuthenticatesMalformedEncryptedDocument()
+    {
+        byte[] bytes = Revision6Fixture();
+        int size = bytes.AsSpan().IndexOf("/Size 6"u8);
+        Assert.True(size >= 0);
+        bytes[size + "/Size ".Length] = (byte)'0';
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfDocument.Open(bytes, "user-password"));
+        PdfDocument document = PdfDocument.OpenWithCompatibilityRecovery(
+            bytes, "user-password");
+
+        Assert.True(document.IsDecrypted);
+        Assert.Equal(PdfPasswordAuthenticationRole.User,
+            document.PasswordAuthenticationRole);
+        Assert.Single(PdfPageInformation.Read(document));
     }
 
     [Fact]
@@ -1208,12 +1487,12 @@ public sealed class PdfEncryptionTests
     internal static byte[] Revision6Fixture() => Convert.FromBase64String(
         "JVBERi0yLjAKJb/3ov4KMSAwIG9iago8PCAvUGFnZXMgMiAwIFIgL1R5cGUgL0NhdGFsb2cgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL0NvdW50IDEgL0tpZHMgWyAzIDAgUiBdIC9UeXBlIC9QYWdlcyA+PgplbmRvYmoKMyAwIG9iago8PCAvQ29udGVudHMgNCAwIFIgL01lZGlhQm94IFsgMCAwIDYxMiA3OTIgXSAvUGFyZW50IDIgMCBSIC9SZXNvdXJjZXMgPDwgPj4gL1R5cGUgL1BhZ2UgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA2NCAvRmlsdGVyIC9GbGF0ZURlY29kZSA+PgpzdHJlYW0KYboOYzqGzywU4FQmfTIt96Axp9pkyFnOR1NeFIbac5yT14ig3iLyXR73If8yc+G9ntENo2/UKApMYIblUlmey2VuZHN0cmVhbQplbmRvYmoKNSAwIG9iago8PCAvQ0YgPDwgL1N0ZENGIDw8IC9BdXRoRXZlbnQgL0RvY09wZW4gL0NGTSAvQUVTVjMgL0xlbmd0aCAzMiA+PiA+PiAvRmlsdGVyIC9TdGFuZGFyZCAvTGVuZ3RoIDI1NiAvTyA8ZjNkNjA4M2JlMDQyMDNlNTlkNWJjNjViZjhhNWU3ZWFhOGM5MzYxNmZkMDllNTY0MzRmMjdjYzdiZTdkNzlmZTUyZGVmYjg5MDE2ZjdmOGJhZTJlNmE3YmEwYTIwYjg4PiAvT0UgPGYxNDk0NTAzMzI1NWVjODAwYmE2Mjc2MWMwNDlmZmViYjc3NDViY2MxZWNjZTAyZjRiYWY4NWQ1YzU2OGUxMTk+IC9QIC00IC9QZXJtcyA8YzQ0NjEzMGQ5ZTFkOGRhODI4MTNkNTUyNTFlODI5Mjk+IC9SIDYgL1N0bUYgL1N0ZENGIC9TdHJGIC9TdGRDRiAvVSA8ZDM2NjE1MjIzZDhlOTMxODU4Yzg0NmIxZDkxNDNiNzY4YmI1M2FkZWJkNmIxZjE1MWZkYzY0ZjgzZmE1NzEzODgyYmEyNTY0YmU5M2U1MzcxOGI2NzllMzBmNTJiYjgwPiAvVUUgPGZhNTc1MWY2YTdhYjE3MzdjZjI5NTU3YWY4NjE4ZmY2NzA0Y2U1ZDFkMTYxOTUxNWYxODc0MWJmMjRjYmYyOTQ+IC9WIDUgPj4KZW5kb2JqCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDY0IDAwMDAwIG4gCjAwMDAwMDAxMjMgMDAwMDAgbiAKMDAwMDAwMDIyOSAwMDAwMCBuIAowMDAwMDAwMzYzIDAwMDAwIG4gCnRyYWlsZXIgPDwgL1Jvb3QgMSAwIFIgL1NpemUgNiAvSUQgWzw0YjhjNjg5ZWU5YTIxMmUwZWU5NGQxYzZhZGYxNmE1OT48ZDViMTI5YmM5ZjFhNzc1NmUwMjhkMzQxODY2MzNhMjQ+XSAvRW5jcnlwdCA1IDAgUiA+PgpzdGFydHhyZWYKOTEwCiUlRU9GCg==");
 
-    private static byte[] Revision4Fixture() => Convert.FromBase64String(
+    internal static byte[] Revision4Fixture() => Convert.FromBase64String(
         "JVBERi0yLjAKJb/3ov4KMSAwIG9iago8PCAvUGFnZXMgMiAwIFIgL1R5cGUgL0NhdGFsb2cgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL0NvdW50IDEgL0tpZHMgWyAzIDAgUiBdIC9UeXBlIC9QYWdlcyA+PgplbmRvYmoKMyAwIG9iago8PCAvQ29udGVudHMgNCAwIFIgL01lZGlhQm94IFsgMCAwIDYxMiA3OTIgXSAvUGFyZW50IDIgMCBSIC9SZXNvdXJjZXMgPDwgPj4gL1R5cGUgL1BhZ2UgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA2NCAvRmlsdGVyIC9GbGF0ZURlY29kZSA+PgpzdHJlYW0KSecG3kRpaOSia/ml8moYxg5UAbhcuHXETddfMkbVaiLNqBIvOAbsW/taa+++E9SDkYUAvilCEhW/u1gABF0i+2VuZHN0cmVhbQplbmRvYmoKNSAwIG9iago8PCAvQ0YgPDwgL1N0ZENGIDw8IC9BdXRoRXZlbnQgL0RvY09wZW4gL0NGTSAvQUVTVjIgL0xlbmd0aCAxNiA+PiA+PiAvRmlsdGVyIC9TdGFuZGFyZCAvTGVuZ3RoIDEyOCAvTyA8ZmQ0YmUyZjAyYWI2YzMzOTUyYTg2NDBlYzFlZmFkZjRlY2Y3MTM4NTgyZDE0MTIzMmY0MDdjYmNiYzhmZDMwMz4gL09FIDw+IC9QIC00IC9SIDQgL1N0bUYgL1N0ZENGIC9TdHJGIC9TdGRDRiAvVSA8MmI0YzdmMDg0ODJmMTRhNzI0ZWNmY2I2OTg4YjRhZTYwMDIxNDQ2OTkwYjllNDExNDA3MWE0ZDkxMDQ5ODRjMT4gL1VFIDw+IC9WIDQgPj4KZW5kb2JqCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDY0IDAwMDAwIG4gCjAwMDAwMDAxMjMgMDAwMDAgbiAKMDAwMDAwMDIyOSAwMDAwMCBuIAowMDAwMDAwMzYzIDAwMDAwIG4gCnRyYWlsZXIgPDwgL1Jvb3QgMSAwIFIgL1NpemUgNiAvSUQgWzw0YjhjNjg5ZWU5YTIxMmUwZWU5NGQxYzZhZGYxNmE1OT48OTI2YTkzNGFjNWM2MmEwYTA4MTgwMjdkOWQ5YTEyYzI+XSAvRW5jcnlwdCA1IDAgUiA+PgpzdGFydHhyZWYKNjc2CiUlRU9GCg==");
 
     private static byte[] PdfDocEncodingRevision4Fixture() => Convert.FromBase64String(
         "JVBERi0yLjAKJb/3ov4KMSAwIG9iago8PCAvUGFnZXMgMiAwIFIgL1R5cGUgL0NhdGFsb2cgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL0NvdW50IDEgL0tpZHMgWyAzIDAgUiBdIC9UeXBlIC9QYWdlcyA+PgplbmRvYmoKMyAwIG9iago8PCAvQ29udGVudHMgNCAwIFIgL01lZGlhQm94IFsgMCAwIDYxMiA3OTIgXSAvUGFyZW50IDIgMCBSIC9SZXNvdXJjZXMgPDwgPj4gL1R5cGUgL1BhZ2UgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA2NCAvRmlsdGVyIC9GbGF0ZURlY29kZSA+PgpzdHJlYW0Kgw0KuscQ6ntGAfOAWGBA9lB4R994D/eetGoaHzFLGmvo2W2nAimdor9VyeoVS9z1hwlIqPT3ViCgcKHm3W1VPGVuZHN0cmVhbQplbmRvYmoKNSAwIG9iago8PCAvQ0YgPDwgL1N0ZENGIDw8IC9BdXRoRXZlbnQgL0RvY09wZW4gL0NGTSAvQUVTVjIgL0xlbmd0aCAxNiA+PiA+PiAvRmlsdGVyIC9TdGFuZGFyZCAvTGVuZ3RoIDEyOCAvTyA8MjliNWEzNmExMzRkODA1ZDlkZThkNGQyZDNjOTQwMmRjZWQ5NGIyNTgyN2QyMzk1MTRkOGRiYmExN2IyMTFjMz4gL09FIDw+IC9QIC00IC9SIDQgL1N0bUYgL1N0ZENGIC9TdHJGIC9TdGRDRiAvVSA8NzYxNjQ2NmI2YTBjN2JkNzE2MjdiN2Q1YmQ2NWVmNTcwMDIxNDQ2OTkwYjllNDExNDA3MWE0ZDkxMDQ5ODRjMT4gL1VFIDw+IC9WIDQgPj4KZW5kb2JqCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDY0IDAwMDAwIG4gCjAwMDAwMDAxMjMgMDAwMDAgbiAKMDAwMDAwMDIyOSAwMDAwMCBuIAowMDAwMDAwMzYzIDAwMDAwIG4gCnRyYWlsZXIgPDwgL1Jvb3QgMSAwIFIgL1NpemUgNiAvSUQgWzw0YjhjNjg5ZWU5YTIxMmUwZWU5NGQxYzZhZGYxNmE1OT48YzU4YzA2ODA0MGRkZWZlNWFhODgzM2M1MzFmMTRlYmY+XSAvRW5jcnlwdCA1IDAgUiA+PgpzdGFydHhyZWYKNjc2CiUlRU9GCg==");
 
-    private static byte[] Revision2Fixture() => Convert.FromBase64String(
+    internal static byte[] Revision2Fixture() => Convert.FromBase64String(
         "JVBERi0yLjAKJb/3ov4KMSAwIG9iago8PCAvUGFnZXMgMiAwIFIgL1R5cGUgL0NhdGFsb2cgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL0NvdW50IDEgL0tpZHMgWyAzIDAgUiBdIC9UeXBlIC9QYWdlcyA+PgplbmRvYmoKMyAwIG9iago8PCAvQ29udGVudHMgNCAwIFIgL01lZGlhQm94IFsgMCAwIDYxMiA3OTIgXSAvUGFyZW50IDIgMCBSIC9SZXNvdXJjZXMgPDwgPj4gL1R5cGUgL1BhZ2UgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA0MSAvRmlsdGVyIC9GbGF0ZURlY29kZSA+PgpzdHJlYW0KZaBGAVdUcOQTTqKiDmfiA7SZnHAUZxFG/VQF8F5tnO4kjPqx1cmsYkdlbmRzdHJlYW0KZW5kb2JqCjUgMCBvYmoKPDwgL0ZpbHRlciAvU3RhbmRhcmQgL0xlbmd0aCA0MCAvTyA8M2Q0YzFmYjdlOWE3Nzc3ODI3ZTZmNmRjZDMxZmEwMzQ4ZTg1NDExODliYWYwMGZlZTJiMjZlNmNlN2QyNzIzZD4gL1AgLTQgL1IgMiAvVSA8ODhiOWI0NjdkNjkwODk1OTNmMjIxOWY5YTZlNWZiMTc3NTZhNjkwMGMxMDcyMjY4NDcxZDM1NDdmOTRhZDBkYz4gL1YgMSA+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDE1IDAwMDAwIG4gCjAwMDAwMDAwNjQgMDAwMDAgbiAKMDAwMDAwMDEyMyAwMDAwMCBuIAowMDAwMDAwMjI5IDAwMDAwIG4gCjAwMDAwMDAzNDAgMDAwMDAgbiAKdHJhaWxlciA8PCAvUm9vdCAxIDAgUiAvU2l6ZSA2IC9JRCBbPDRiOGM2ODllZTlhMjEyZTBlZTk0ZDFjNmFkZjE2YTU5PjwyYWFiOTA2NjI2ODFlY2Y5NTAwZmY3ZGU5ZjFmMjM2Mz5dIC9FbmNyeXB0IDUgMCBSID4+CnN0YXJ0eHJlZgo1NDYKJSVFT0YK");
 }

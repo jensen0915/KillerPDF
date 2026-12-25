@@ -3,6 +3,7 @@ using KillerPdf.Engine.Documents;
 using KillerPdf.Engine.Editing;
 using KillerPdf.Engine.Filters;
 using KillerPdf.Engine.Objects;
+using KillerPdf.Engine.Rendering;
 using Xunit;
 
 namespace KillerPdf.Engine.Tests.Editing;
@@ -28,10 +29,10 @@ public sealed class PdfAutoSizeFormFieldTests
             ? document.Resolve(reference) : value;
         var appearances = Assert.IsType<PdfDictionary>(Resolve(widget[new PdfName("AP"u8)]));
         var normal = Assert.IsType<PdfStream>(Resolve(appearances[new PdfName("N"u8)]));
-        string content = Encoding.Latin1.GetString(PdfStreamDecoder.Decode(normal));
-        Assert.Contains("(Ada) Tj", content);
-        // The automatic size resolves to a real size for the drawn text, never 0 Tf.
-        Assert.DoesNotContain(" 0 Tf", content);
+        Assert.Contains("(Ada) Tj", Encoding.Latin1.GetString(PdfStreamDecoder.Decode(normal)));
+        var frame = new PdfPageRenderer(document).Render(0, new PdfRenderOptions(200, 100));
+        Assert.Empty(frame.Diagnostics);
+        Assert.Contains(frame.Pixels.ToArray(), channel => channel != 255);
     }
 
     [Fact]
@@ -40,18 +41,13 @@ public sealed class PdfAutoSizeFormFieldTests
         byte[] saved = new PdfIncrementalPageEditor(PdfDocument.Open(Form("/Helv 0 Tf 0 g")))
             .SetTextFieldValue("Name", "").Build();
 
-        // The fork's engine has no renderer, so the check reads the drawn appearance instead: a
-        // widget without /MK colors paints no area and strokes no border, only its text.
-        var document = PdfDocument.Open(saved);
-        var widget = Assert.IsType<PdfDictionary>(document.Resolve(new PdfIndirectReference(4, 0)));
-        PdfObject Resolve(PdfObject value) => value is PdfIndirectReference reference
-            ? document.Resolve(reference) : value;
-        var appearances = Assert.IsType<PdfDictionary>(Resolve(widget[new PdfName("AP"u8)]));
-        var normal = Assert.IsType<PdfStream>(Resolve(appearances[new PdfName("N"u8)]));
-        string[] operators = Encoding.Latin1.GetString(PdfStreamDecoder.Decode(normal))
-            .Split([' ', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries);
-        foreach (string paint in new[] { "f", "F", "f*", "B", "B*", "b", "b*", "S", "s", "RG" })
-            Assert.DoesNotContain(paint, operators);
+        var frame = new PdfPageRenderer(PdfDocument.Open(saved))
+            .Render(0, new PdfRenderOptions(200, 100, transparentBackground: true));
+
+        Assert.Empty(frame.Diagnostics);
+        byte[] pixels = frame.Pixels.ToArray();
+        for (int offset = 3; offset < pixels.Length; offset += 4)
+            Assert.Equal(0, pixels[offset]);
     }
 
     private static byte[] Form(string appearance)

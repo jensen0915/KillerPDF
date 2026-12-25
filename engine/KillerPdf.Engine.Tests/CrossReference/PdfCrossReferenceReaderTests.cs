@@ -113,6 +113,124 @@ public sealed class PdfCrossReferenceReaderTests
     }
 
     [Fact]
+    public void ReadSection_CompatibilityRecoveryPrefersExactCrossReferenceStream()
+    {
+        byte[] stream = XrefStream(
+            [0, 0, 0, 255, 255],
+            "<< /Type /XRef /Size 1 /W [1 2 2] /Length 5 >>");
+        byte[] classic =
+            "\nxref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 >>"u8.ToArray();
+        byte[] source = [.. stream, .. new byte[100], .. classic];
+
+        PdfCrossReferenceSection section = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true);
+
+        Assert.True(section.IsStream);
+        Assert.Equal(0, section.Offset);
+    }
+
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryFindsNearbyCrossReferenceStream()
+    {
+        byte[] prefix = "endobj\n"u8.ToArray();
+        byte[] stream = XrefStream(
+            [0, 0, 0, 255, 255],
+            "<< /Type /XRef /Size 1 /W [1 2 2] /Length 5 >>");
+        byte[] source = [.. prefix, .. stream];
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceReader.ReadSection(source, 0));
+        PdfCrossReferenceSection section = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true);
+
+        Assert.True(section.IsStream);
+        Assert.Equal(prefix.Length, section.Offset);
+    }
+
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryFindsCrossReferenceStreamPastManyOrdinaryDictionaries()
+    {
+        var filler = new StringBuilder("endobj\n");
+        for (int number = 1; number <= 600; number++)
+            filler.Append(number).Append(" 0 obj\n<< /Type /Annot /N ").Append(number).Append(" >>\nendobj\n");
+        byte[] prefix = Encoding.ASCII.GetBytes(filler.ToString());
+        byte[] stream = XrefStream(
+            [0, 0, 0, 255, 255],
+            "<< /Type /XRef /Size 1 /W [1 2 2] /Length 5 >>");
+        byte[] source = [.. prefix, .. stream];
+
+        PdfCrossReferenceSection section = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true);
+
+        Assert.True(section.IsStream);
+        Assert.Equal(prefix.Length, section.Offset);
+    }
+
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryScansPastNumbersThatAreNotObjectHeaders()
+    {
+        // Thousands of number tokens sit between the bad target and the stream. Each is a
+        // digit after a boundary, so the scan must reject them without parsing an object.
+        var filler = new StringBuilder("endobj\n");
+        for (int index = 0; index < 5000; index++)
+            filler.Append(index).Append(' ').Append(index * 3).Append(" m 12.5 7 l\n");
+        filler.Append("12 0 objx 12 0 ob 12x 0 obj 120 obj 12 1 obj\n");
+        byte[] prefix = Encoding.ASCII.GetBytes(filler.ToString());
+        byte[] stream = XrefStream(
+            [0, 0, 0, 255, 255],
+            "<< /Type /XRef /Size 1 /W [1 2 2] /Length 5 >>");
+        byte[] source = [.. prefix, .. stream];
+
+        PdfCrossReferenceSection section = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true);
+
+        Assert.True(section.IsStream);
+        Assert.Equal(prefix.Length, section.Offset);
+    }
+
+    [Theory]
+    [InlineData("9 %note\n0 obj")]
+    [InlineData("9 +0 obj")]
+    [InlineData("9\t0\r\nobj")]
+    [InlineData("9 0 obj")]
+    public void ReadSection_CompatibilityRecoveryAcceptsUnusualObjectHeaders(string header)
+    {
+        byte[] prefix = "endobj\n"u8.ToArray();
+        byte[] stream =
+        [
+            .. Encoding.ASCII.GetBytes(header
+                        + " << /Type /XRef /Size 1 /W [1 2 2] /Length 5 >> stream\n")
+,
+            .. new byte[] { 0, 0, 0, 255, 255 },
+            .. "\nendstream endobj"u8.ToArray(),
+        ];
+        byte[] source = [.. prefix, .. stream];
+
+        PdfCrossReferenceSection section = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true);
+
+        Assert.True(section.IsStream);
+        Assert.Equal(prefix.Length, section.Offset);
+    }
+
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryFindsClassicTableFromMalformedTarget()
+    {
+        byte[] table =
+            "xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 >>\n"u8.ToArray();
+        byte[] malformedTarget = "214425x\n"u8.ToArray();
+        byte[] source = [.. table, .. malformedTarget];
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceReader.ReadSection(source, table.Length));
+        PdfCrossReferenceSection section = PdfCrossReferenceReader.ReadSection(
+            source, table.Length, compatibilityRecovery: true);
+
+        Assert.False(section.IsStream);
+        Assert.Equal(0, section.Offset);
+    }
+
+    [Fact]
     public void ReadSection_CanonicalizesObjectZeroCrossReferenceStreamGeneration()
     {
         byte[] source = XrefStream(
@@ -123,6 +241,114 @@ public sealed class PdfCrossReferenceReaderTests
 
         Assert.Equal(PdfCrossReferenceEntryType.Free, entry.Type);
         Assert.Equal(65_535, entry.Field2);
+    }
+
+    // Pillow writes this into every PDF it makes, so only the exact entry is let through.
+    [Theory]
+    [InlineData("0000000000 65536 f", true)]
+    [InlineData("0000000000 65536 n", false)]
+    [InlineData("0000000000 65537 f", false)]
+    public void ReadSection_AcceptsPillowsFreeListHeadAndNothingNearIt(string entry, bool accepted)
+    {
+        byte[] source = Encoding.ASCII.GetBytes($"xref\n0 1\n{entry}\ntrailer\n<< /Size 1 >>");
+        if (!accepted)
+        {
+            Assert.Throws<PdfSyntaxException>(() => PdfCrossReferenceReader.ReadSection(source, 0));
+            return;
+        }
+        PdfCrossReferenceEntry head = PdfCrossReferenceReader.ReadSection(source, 0)[0];
+        Assert.Equal(PdfCrossReferenceEntryType.Free, head.Type);
+        Assert.Equal(65_535, head.Field2);
+    }
+
+    // That entry failing is what sends an encrypted file with a lost /Encrypt to recovery, where the
+    // hidden encryption is caught, as GHOSTSCRIPT-691661-1.pdf shows. Pillow never encrypts.
+    [Theory]
+    [InlineData("/Encrypt 5 0 R")]
+    [InlineData("/Filter /Standard")]
+    [InlineData("/Filter /Adobe.PubSec")]
+    public void ReadSection_LeavesThatEntryToRecoveryInAFileThatMentionsEncryption(string mention)
+    {
+        byte[] source = Encoding.ASCII.GetBytes($"xref\n0 1\n0000000000 65536 f\ntrailer\n<< /Size 1 >>\n5 0 obj << {mention} >> endobj");
+        Assert.Throws<PdfSyntaxException>(() => PdfCrossReferenceReader.ReadSection(source, 0));
+    }
+
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryCanonicalizesMalformedObjectZeroGeneration()
+    {
+        byte[] source = Encoding.ASCII.GetBytes(
+            "xref\n0 1\n0000000000 65537 f\ntrailer\n<< /Size 1 >>");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceReader.ReadSection(source, 0));
+        PdfCrossReferenceEntry entry = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true)[0];
+
+        Assert.Equal(PdfCrossReferenceEntryType.Free, entry.Type);
+        Assert.Equal(65_535, entry.Field2);
+    }
+
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryCanonicalizesInUseObjectZero()
+    {
+        byte[] source = Encoding.ASCII.GetBytes(
+            "xref\n0 1\n0000000010 00000 n\ntrailer\n<< /Size 1 >>");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceReader.ReadSection(source, 0));
+        PdfCrossReferenceEntry entry = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true)[0];
+
+        Assert.Equal(PdfCrossReferenceEntryType.Free, entry.Type);
+        Assert.Equal(0, entry.Field1);
+        Assert.Equal(65_535, entry.Field2);
+    }
+
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryUsesLastDuplicateEntry()
+    {
+        byte[] source = Encoding.ASCII.GetBytes(
+            "xref\n0 1\n0000000010 00000 n\n0 1\n0000000000 65535 f\n" +
+            "trailer\n<< /Size 1 >>");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceReader.ReadSection(source, 0));
+        PdfCrossReferenceEntry entry = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true)[0];
+
+        Assert.Equal(PdfCrossReferenceEntryType.Free, entry.Type);
+        Assert.Equal(0, entry.Field1);
+        Assert.Equal(65_535, entry.Field2);
+    }
+
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryRenumbersSubsectionThatStartsWithObjectZeroAtOne()
+    {
+        string padding = new('x', 200);
+        byte[] source = Encoding.ASCII.GetBytes(
+            "xref\n1 3\n0000000000 65535 f \n0000000009 00000 n \n0000000040 00000 n \n" +
+            "trailer\n<< /Size 3 >>\n" + padding);
+
+        PdfCrossReferenceSection section = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true);
+
+        Assert.Equal([0, 1, 2], [.. section.Keys.Order()]);
+        Assert.Equal(9, section[1].Field1);
+        Assert.Equal(40, section[2].Field1);
+    }
+
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryIgnoresRetiredInUsePlaceholder()
+    {
+        byte[] source = Encoding.ASCII.GetBytes(
+            "xref\n0 2\n0000000000 65535 f\n0000000000 65536 n\ntrailer\n<< /Size 2 >>");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceReader.ReadSection(source, 0));
+        PdfCrossReferenceEntry entry = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true)[1];
+
+        Assert.Equal(PdfCrossReferenceEntryType.Null, entry.Type);
     }
 
     [Theory]
@@ -250,6 +476,21 @@ public sealed class PdfCrossReferenceReaderTests
     }
 
     [Fact]
+    public void ReadSection_CompatibilityRecoveryFindsDistantClassicTable()
+    {
+        byte[] prefix = Encoding.ASCII.GetBytes(new string('x', 2_048) + "\n");
+        byte[] table = "xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 >>"u8.ToArray();
+        byte[] source = [.. prefix, .. table];
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceReader.ReadSection(source, 0));
+        PdfCrossReferenceSection section = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true);
+
+        Assert.Equal(prefix.Length, section.Offset);
+    }
+
+    [Fact]
     public void ReadSection_AllowsAFreeEntryAtTheTrailerSizeBoundary()
     {
         byte[] source = Encoding.ASCII.GetBytes(
@@ -276,6 +517,37 @@ public sealed class PdfCrossReferenceReaderTests
         Assert.Equal(PdfCrossReferenceEntryType.InUse, recovered[1].Type);
     }
 
+    [Fact]
+    public void ReadSection_CompatibilityRecoveryAllowsZeroTrailerSize()
+    {
+        byte[] source = Encoding.ASCII.GetBytes(
+            "xref\n0 2\n0000000000 65535 f\n0000000010 00000 n\n" +
+            "trailer\n<< /Size 0 >>");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceReader.ReadSection(source, 0));
+        PdfCrossReferenceSection recovered = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true);
+
+        Assert.Equal(PdfCrossReferenceEntryType.InUse, recovered[1].Type);
+    }
+
+    [Theory]
+    [InlineData("0000009999 00000 n")]
+    [InlineData("0000000010 65535 n")]
+    public void ReadSection_CompatibilityRecoveryIgnoresUnusableInUseEntries(string entry)
+    {
+        byte[] source = Encoding.ASCII.GetBytes(
+            $"xref\n0 2\n0000000000 65535 f\n{entry}\ntrailer\n<< /Size 2 >>");
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            PdfCrossReferenceReader.ReadSection(source, 0));
+        PdfCrossReferenceSection recovered = PdfCrossReferenceReader.ReadSection(
+            source, 0, compatibilityRecovery: true);
+
+        Assert.Equal(PdfCrossReferenceEntryType.Null, recovered[1].Type);
+    }
+
     private static byte[] XrefStream(byte[] payload, string dictionary)
     {
         byte[] prefix = Encoding.ASCII.GetBytes($"9 0 obj {dictionary} stream\n");
@@ -292,4 +564,31 @@ public sealed class PdfCrossReferenceReaderTests
     }
 
     private static PdfName Name(string value) => new(Encoding.ASCII.GetBytes(value));
+}
+
+// A timing test runs alone: sharing the cores with the rest of the suite measured the other tests' load,
+// and it went past ten seconds in a full run while it finished in about a second on its own.
+[CollectionDefinition(nameof(CrossReferenceRecoveryTimingCollection), DisableParallelization = true)]
+public sealed class CrossReferenceRecoveryTimingCollection;
+
+[Collection(nameof(CrossReferenceRecoveryTimingCollection))]
+public sealed class PdfCrossReferenceRecoveryTimingTests
+{
+    [Theory]
+    [InlineData("1 0 obj ( ")]
+    [InlineData("1 0 obj << /A ( ")]
+    public void ReadSection_CompatibilityRecoveryGivesUpQuicklyOnPackedUnclosedObjects(string unit)
+    {
+        // Each header opens a string that never closes, so every full parse reads to the end of
+        // the file. Before the dictionary check and parse limit this took minutes.
+        var filler = new StringBuilder("endobj\n");
+        while (filler.Length < 2 * 1024 * 1024) filler.Append(unit);
+        byte[] source = Encoding.ASCII.GetBytes(filler.ToString());
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.ThrowsAny<Exception>(() =>
+            PdfCrossReferenceReader.ReadSection(source, 0, compatibilityRecovery: true));
+
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"Recovery took {clock.Elapsed}.");
+    }
 }

@@ -1,5 +1,4 @@
 using System.Text;
-using System.IO.Compression;
 using KillerPdf.Engine.Documents;
 using KillerPdf.Engine.Editing;
 using KillerPdf.Engine.Objects;
@@ -11,41 +10,66 @@ namespace KillerPdf.Engine.Tests.Documents;
 
 public sealed class PdfDocumentTests
 {
-    [Fact]
-    public void OpenStream_ReadsFromCurrentPositionAndOwnsBytes()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Open_NonseekableShortReadsLeaveSourceOpen(bool recovery)
     {
-        byte[] pdf = ObjectStreamPdf();
-        using var source = new MemoryStream(new byte[pdf.Length + 4], writable: true);
-        source.Position = 4;
-        source.Write(pdf);
-        source.Position = 4;
-
-        PdfDocument document = PdfDocument.Open(source);
-
+        using var source = new ShortReadSource(ObjectStreamPdf());
+        PdfDocument document = recovery
+            ? PdfDocument.OpenWithCompatibilityRecovery(source, string.Empty)
+            : PdfDocument.Open(source, string.Empty);
         Assert.True(source.CanRead);
-        Assert.Equal(source.Length, source.Position);
-        source.Position = 4;
-        source.Write(new byte[pdf.Length]);
         source.Dispose();
         Assert.Equal("hello", Text(Assert.IsType<PdfString>(document.Resolve(1))));
     }
 
-    [Fact]
-    public void OpenStream_ReadsNonSeekableInputWithoutClosingIt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Open_RejectsTruncatedOrOversizedSeekableSource(bool recovery)
+    {
+        using var truncated = new ReportedLengthSource(ObjectStreamPdf(), 10000);
+        using var oversized = new ReportedLengthSource([], (long)Array.MaxLength + 1);
+        Assert.Throws<EndOfStreamException>(() => OpenSource(truncated));
+        Assert.Throws<IOException>(() => OpenSource(oversized));
+        Assert.True(truncated.CanRead);
+        Assert.True(oversized.CanRead);
+
+        PdfDocument OpenSource(Stream source) => recovery
+            ? PdfDocument.OpenWithCompatibilityRecovery(source)
+            : PdfDocument.Open(source);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Open_StreamReadsFromCurrentPositionAndOwnsLazyObjectBytes(bool recovery)
     {
         byte[] pdf = ObjectStreamPdf();
-        using var compressed = new MemoryStream();
-        using (var compressor = new DeflateStream(compressed, CompressionLevel.Fastest,
-            leaveOpen: true))
-            compressor.Write(pdf);
-        compressed.Position = 0;
-        using var source = new DeflateStream(compressed, CompressionMode.Decompress,
-            leaveOpen: true);
-
-        Assert.False(source.CanSeek);
-        PdfDocument document = PdfDocument.Open(source);
+        byte[] input = [1, 2, 3, .. pdf];
+        using var source = new MemoryStream(input, writable: true);
+        source.Position = 3;
+        PdfDocument document = recovery
+            ? PdfDocument.OpenWithCompatibilityRecovery(source)
+            : PdfDocument.Open(source);
 
         Assert.True(source.CanRead);
+        Assert.Equal(source.Length, source.Position);
+        Array.Clear(input);
+        Assert.Equal("hello", Text(Assert.IsType<PdfString>(document.Resolve(1))));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Open_MemoryStillOwnsLazyObjectBytes(bool recovery)
+    {
+        byte[] input = ObjectStreamPdf();
+        PdfDocument document = recovery
+            ? PdfDocument.OpenWithCompatibilityRecovery(input)
+            : PdfDocument.Open(input);
+        Array.Clear(input);
         Assert.Equal("hello", Text(Assert.IsType<PdfString>(document.Resolve(1))));
     }
 
@@ -74,6 +98,308 @@ public sealed class PdfDocumentTests
         Assert.Equal(5, Assert.IsType<PdfInteger>(document.Resolve(1)).Value);
         var stream = Assert.IsType<PdfStream>(document.Resolve(new PdfIndirectReference(2, 0)));
         Assert.Equal("Hello", Encoding.ASCII.GetString(stream.EncodedData.Span));
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecoveryFindsObjectAtMalformedXrefOffset()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int objectOffset = source.Length;
+        source.Append("1 0 obj << /Type /Catalog >> endobj\n");
+        source.Append(new string('x', 200)).Append('\n');
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 2\n0000000000 65535 f\n");
+        source.Append($"{objectOffset + 100:0000000000} 00000 n\n");
+        source.Append("trailer << /Size 2 /Root 1 0 R >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        PdfDocument strict = PdfDocument.Open(bytes);
+        Assert.Throws<PdfSyntaxException>(() => strict.Resolve(1));
+        PdfDocument recovered = PdfDocument.OpenWithCompatibilityRecovery(bytes);
+
+        Assert.Equal(Name("Catalog"),
+            Assert.IsType<PdfDictionary>(recovered.Resolve(1))[Name("Type")]);
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecoveryFindsObjectMissingFromXref()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        source.Append("1 0 obj << /Type /Catalog >> endobj\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 1\n0000000000 65535 f\n");
+        source.Append("trailer << /Size 2 /Root 1 0 R >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Same(PdfNull.Instance,
+            PdfDocument.Open(bytes).Resolve(new PdfIndirectReference(1, 0)));
+        PdfDocument recovered = PdfDocument.OpenWithCompatibilityRecovery(bytes);
+
+        Assert.Equal(Name("Catalog"), Assert.IsType<PdfDictionary>(
+            recovered.Resolve(new PdfIndirectReference(1, 0)))[Name("Type")]);
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecoveryFindsReferencedObjectMarkedFree()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        source.Append("1 0 obj << /Type /Catalog >> endobj\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 2\n0000000000 65535 f\n0000000000 00000 f\n");
+        source.Append("trailer << /Size 2 /Root 1 0 R >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Same(PdfNull.Instance,
+            PdfDocument.Open(bytes).Resolve(new PdfIndirectReference(1, 0)));
+        PdfDocument recovered = PdfDocument.OpenWithCompatibilityRecovery(bytes);
+
+        Assert.Equal(Name("Catalog"), Assert.IsType<PdfDictionary>(
+            recovered.Resolve(new PdfIndirectReference(1, 0)))[Name("Type")]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecoveryPersistsOnlyAnUnambiguousCatalogForWriting(bool ambiguous)
+    {
+        string[] objects =
+        [
+            "<< /Producer (broken root) >>",
+            "<< /Type /Catalog /Pages 3 0 R >>",
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 30 40] >>",
+            ambiguous ? "<< /Type /Catalog /Pages 3 0 R >>" : "null"
+        ];
+        var source = new StringBuilder("%PDF-2.0\n");
+        var offsets = new List<int>();
+        for (int index = 0; index < objects.Length; index++)
+        {
+            offsets.Add(source.Length);
+            source.Append($"{index + 1} 0 obj {objects[index]} endobj\n");
+        }
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 6\n0000000000 65535 f\n");
+        foreach (int offset in offsets) source.Append($"{offset:0000000000} 00000 n\n");
+        source.Append($"trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+        Assert.Throws<InvalidOperationException>(() => PdfPageInformation.Read(PdfDocument.Open(bytes)));
+        PdfDocument recovered = PdfDocument.OpenWithCompatibilityRecovery(bytes);
+        if (ambiguous)
+        {
+            Assert.Throws<InvalidOperationException>(() => PdfPageInformation.Read(recovered));
+            Assert.Equal(1, Assert.IsType<PdfIndirectReference>(recovered.Trailer[Name("Root")]).ObjectNumber);
+            Assert.Throws<InvalidOperationException>(() => PdfDocumentWriter.Write(recovered));
+        }
+        else
+        {
+            Assert.Equal(30, Assert.Single(PdfPageInformation.Read(recovered)).Width);
+            Assert.Equal(2, Assert.IsType<PdfIndirectReference>(recovered.Trailer[Name("Root")]).ObjectNumber);
+            Assert.Equal(30, Assert.Single(PdfPageInformation.Read(
+                PdfDocument.Open(PdfDocumentWriter.Write(recovered)))).Width);
+        }
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecoveryAllowsCatalogWithoutType()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int catalogOffset = source.Length;
+        source.Append("1 0 obj << /Pages 2 0 R >> endobj\n");
+        int pagesOffset = source.Length;
+        source.Append("2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        int pageOffset = source.Length;
+        source.Append("3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n");
+        int contentOffset = source.Length;
+        source.Append("4 0 obj << /Length 0 >> stream\n\nendstream endobj\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 5\n0000000000 65535 f\n");
+        source.Append($"{catalogOffset:0000000000} 00000 n\n");
+        source.Append($"{pagesOffset:0000000000} 00000 n\n");
+        source.Append($"{pageOffset:0000000000} 00000 n\n");
+        source.Append($"{contentOffset:0000000000} 00000 n\n");
+        source.Append("trailer << /Size 5 /Root 1 0 R >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Throws<InvalidOperationException>(() =>
+            new PdfPageContentReader(PdfDocument.Open(bytes)));
+        Assert.Equal(1, new PdfPageContentReader(
+            PdfDocument.OpenWithCompatibilityRecovery(bytes)).PageCount);
+    }
+
+    [Theory]
+    [InlineData(" /Parent 9 0 R", "")]
+    [InlineData("", "")]
+    [InlineData("", " /Parent 9 0 R")]
+    public void OpenWithCompatibilityRecoveryIgnoresBrokenPageTreeParents(
+        string rootParent, string pageParent)
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int catalogOffset = source.Length;
+        source.Append("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        int pagesOffset = source.Length;
+        source.Append($"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1{rootParent} >> endobj\n");
+        int pageOffset = source.Length;
+        source.Append($"3 0 obj << /Type /Page{pageParent} /MediaBox [0 0 10 10] >> endobj\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 4\n0000000000 65535 f\n");
+        source.Append($"{catalogOffset:0000000000} 00000 n\n");
+        source.Append($"{pagesOffset:0000000000} 00000 n\n");
+        source.Append($"{pageOffset:0000000000} 00000 n\n");
+        source.Append("trailer << /Size 4 /Root 1 0 R >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Throws<InvalidOperationException>(() =>
+            new PdfPageContentReader(PdfDocument.Open(bytes)));
+        Assert.Equal(1, new PdfPageContentReader(
+            PdfDocument.OpenWithCompatibilityRecovery(bytes)).PageCount);
+    }
+
+    [Theory]
+    [InlineData("", " /Count 1", " /Type /Page")]
+    [InlineData(" /Type /Pages", "", " /Type /Page")]
+    [InlineData(" /Type /Pages", " /Count 7", " /Type /Page")]
+    [InlineData(" /Type /Pages", " /Count -1", " /Type /Page")]
+    [InlineData(" /Type /Pages", " /Count (1)", " /Type /Page")]
+    [InlineData(" /Type /Pages", " /Count null", " /Type /Page")]
+    [InlineData(" /Type /Pages", " /Count 99 0 R", " /Type /Page")]
+    [InlineData(" /Type /Pages", " /Count 2 0 R", " /Type /Page")]
+    [InlineData(" /Type /Pages", " /Count 4 0 R", " /Type /Page")]
+    [InlineData(" /Type /Pages", " /Count 1", "")]
+    [InlineData(" /Type /Page", " /Count 1", " /Type /Page")]
+    [InlineData(" /Type /Pages", " /Count 1", " /Type /Pages")]
+    public void OpenWithCompatibilityRecoveryInfersIncompletePageTreeDeclarations(
+        string pagesType, string count, string pageType)
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int catalogOffset = source.Length;
+        source.Append("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        int pagesOffset = source.Length;
+        source.Append($"2 0 obj <<{pagesType} /Kids [3 0 R]{count} >> endobj\n");
+        int pageOffset = source.Length;
+        source.Append($"3 0 obj <<{pageType} /Parent 2 0 R /MediaBox [0 0 10 10] >> endobj\n");
+        int countOffset = source.Length;
+        source.Append("4 0 obj << /Length 4 0 R >> stream\n2\nendstream endobj\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 5\n0000000000 65535 f\n");
+        source.Append($"{catalogOffset:0000000000} 00000 n\n");
+        source.Append($"{pagesOffset:0000000000} 00000 n\n");
+        source.Append($"{pageOffset:0000000000} 00000 n\n");
+        source.Append($"{countOffset:0000000000} 00000 n\n");
+        source.Append("trailer << /Size 5 /Root 1 0 R >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        if (count == " /Count 4 0 R")
+            Assert.Throws<PdfSyntaxException>(() =>
+                new PdfPageContentReader(PdfDocument.Open(bytes)));
+        else
+            Assert.Throws<InvalidOperationException>(() =>
+                new PdfPageContentReader(PdfDocument.Open(bytes)));
+        Assert.Equal(1, new PdfPageContentReader(
+            PdfDocument.OpenWithCompatibilityRecovery(bytes)).PageCount);
+    }
+
+    [Theory]
+    [InlineData("3 0 R 4 0 R 5 0 R")]
+    [InlineData("4 0 R 3 0 R 5 0 R")]
+    [InlineData("4 0 R 5 0 R 3 0 R")]
+    [InlineData("3 0 R 4 0 R 5 0 R", true)]
+    [InlineData("4 0 R 3 0 R 5 0 R", true)]
+    [InlineData("4 0 R 5 0 R 3 0 R", true)]
+    public void OpenWithCompatibilityRecoverySkipsEmptyPageTreeBranches(string kids, bool cycle = false)
+    {
+        string[] objects =
+        [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            $"<< /Type /Pages /Kids [{kids}] /Count 2 /MediaBox [0 0 30 40] >>",
+            $"<< /Type /Pages /Parent 2 0 R /Kids [{(cycle ? "3 0 R" : "")}] /Count 0 /MediaBox [0 0 99 99] >>",
+            "<< /Type /Page /Parent 2 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 60] >>"
+        ];
+        var source = new StringBuilder("%PDF-2.0\n");
+        var offsets = new List<int>();
+        for (int index = 0; index < objects.Length; index++)
+        {
+            offsets.Add(source.Length);
+            source.Append($"{index + 1} 0 obj {objects[index]} endobj\n");
+        }
+        int xrefOffset = source.Length;
+        source.Append($"xref\n0 {objects.Length + 1}\n0000000000 65535 f\n");
+        foreach (int offset in offsets) source.Append($"{offset:0000000000} 00000 n\n");
+        source.Append($"trailer << /Size {objects.Length + 1} /Root 1 0 R >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Contains(cycle ? "cycle" : "Kids array is empty", Assert.Throws<InvalidOperationException>(() =>
+            PdfPageInformation.Read(PdfDocument.Open(bytes))).Message, StringComparison.Ordinal);
+        IReadOnlyList<PdfPageInformation> pages = PdfPageInformation.Read(
+            PdfDocument.OpenWithCompatibilityRecovery(bytes));
+        Assert.Collection(pages,
+            page => { Assert.Equal(30, page.Width); Assert.Equal(40, page.Height); },
+            page => { Assert.Equal(50, page.Width); Assert.Equal(60, page.Height); });
+        if (cycle)
+        {
+            PdfDocument recovered = PdfDocument.OpenWithCompatibilityRecovery(bytes);
+            Assert.Throws<InvalidOperationException>(() => new PdfIncrementalPageEditor(recovered));
+            Assert.Contains("A cyclic page-tree reference was omitted.",
+                new PdfPageContentReader(recovered).Read(0).Diagnostics);
+        }
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecoveryIgnoresNullPageTreeKids()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int catalogOffset = source.Length;
+        source.Append("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        int pagesOffset = source.Length;
+        source.Append("2 0 obj << /Type /Pages /Kids [null 3 0 R null] /Count 1 >> endobj\n");
+        int pageOffset = source.Length;
+        source.Append("3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >> endobj\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 4\n0000000000 65535 f\n");
+        source.Append($"{catalogOffset:0000000000} 00000 n\n");
+        source.Append($"{pagesOffset:0000000000} 00000 n\n");
+        source.Append($"{pageOffset:0000000000} 00000 n\n");
+        source.Append("trailer << /Size 4 /Root 1 0 R >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Throws<InvalidOperationException>(() =>
+            new PdfPageContentReader(PdfDocument.Open(bytes)));
+        Assert.Equal(1, new PdfPageContentReader(
+            PdfDocument.OpenWithCompatibilityRecovery(bytes)).PageCount);
+    }
+
+    [Fact]
+    public void OpenWithCompatibilityRecoveryIgnoresMissingInUsePageTreeKids()
+    {
+        var source = new StringBuilder("%PDF-2.0\n");
+        int catalogOffset = source.Length;
+        source.Append("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        int pagesOffset = source.Length;
+        source.Append("2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n");
+        int pageOffset = source.Length;
+        source.Append("3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >> endobj\n");
+        int xrefOffset = source.Length;
+        source.Append("xref\n0 5\n0000000000 65535 f\n");
+        source.Append($"{catalogOffset:0000000000} 00000 n\n");
+        source.Append($"{pagesOffset:0000000000} 00000 n\n");
+        source.Append($"{pageOffset:0000000000} 00000 n\n");
+        source.Append($"{pageOffset + 20:0000000000} 00000 n\n");
+        source.Append("trailer << /Size 5 /Root 1 0 R >>\n");
+        source.Append($"startxref\n{xrefOffset}\n%%EOF\n");
+        byte[] bytes = Encoding.ASCII.GetBytes(source.ToString());
+
+        Assert.Throws<PdfSyntaxException>(() =>
+            new PdfPageContentReader(PdfDocument.Open(bytes)));
+        Assert.Equal(1, new PdfPageContentReader(
+            PdfDocument.OpenWithCompatibilityRecovery(bytes)).PageCount);
     }
 
     [Fact]
@@ -107,6 +433,20 @@ public sealed class PdfDocumentTests
 
         Assert.Contains("does not match its compressed cross-reference entry",
             error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(65535)]
+    public void Resolve_RecoveryMatchesCompressedObjectNumbersDespiteIncorrectIndexes(int index)
+    {
+        byte[] bytes = ObjectStreamPdf(firstCompressedIndex: index);
+        Assert.Throws<PdfSyntaxException>(() => PdfDocument.Open(bytes).Resolve(1));
+        PdfDocument document = PdfDocument.OpenWithCompatibilityRecovery(bytes);
+        Assert.Equal("hello", Text(Assert.IsType<PdfString>(document.Resolve(1))));
+        PdfDictionary other = Assert.IsType<PdfDictionary>(document.Resolve(2));
+        Assert.Equal(42, Assert.IsType<PdfInteger>(other[Name("Answer")]).Value);
+        Assert.Same(other, document.Resolve(2));
     }
 
     [Fact]
@@ -413,4 +753,15 @@ public sealed class PdfDocumentTests
 
     private static PdfName Name(string value) => new(Encoding.ASCII.GetBytes(value));
     private static string Text(PdfString value) => Encoding.ASCII.GetString(value.Bytes.Span);
+
+    private sealed class ShortReadSource(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+        public override int Read(Span<byte> buffer) => base.Read(buffer[..Math.Min(7, buffer.Length)]);
+    }
+
+    private sealed class ReportedLengthSource(byte[] bytes, long length) : MemoryStream(bytes)
+    {
+        public override long Length => length;
+    }
 }

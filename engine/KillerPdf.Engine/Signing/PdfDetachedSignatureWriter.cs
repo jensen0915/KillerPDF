@@ -9,6 +9,7 @@ using KillerPdf.Engine.CrossReference;
 using KillerPdf.Engine.Fonts;
 using KillerPdf.Engine.Objects;
 using KillerPdf.Engine.Security;
+using KillerPdf.Engine.Rendering;
 using KillerPdf.Engine.Writing;
 
 namespace KillerPdf.Engine.Signing;
@@ -34,6 +35,41 @@ public static class PdfDetachedSignatureWriter
     private const long RangeSentinel4 = 4_444_444_444;
     private const int MaximumReservedSignatureSize = 1_048_576;
 
+    /// <summary>
+    /// Selects the default unsigned signature field, then any other prepared unsigned signature
+    /// field in form order, or else an unused numbered name for a new field. With
+    /// <paramref name="preferNewField"/>, for a visible signature the signer placed, an uncertified
+    /// document gets a new field at that place; a certified document still uses a prepared field,
+    /// the only kind it accepts. Signing still enforces certification, field locks, and seed values.
+    /// </summary>
+    public static string FindAvailableSignatureFieldName(PdfDocument document, bool preferNewField = false)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var candidates = new List<SignatureFieldCandidate>();
+        PdfPageTree tree = PdfPageTree.Read(document);
+        FindField(document, tree, "Signature1", names, candidates);
+
+        // A field the document prepared for signing, such as an approval field, is signed before a
+        // new one is added. Signature1 keeps its place as the default; the rest follow form order.
+        if (!preferNewField || ReadCertificationPermission(document).HasValue)
+        {
+            var nameCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (SignatureFieldCandidate candidate in candidates)
+                nameCounts[candidate.Name] = nameCounts.GetValueOrDefault(candidate.Name) + 1;
+            foreach (SignatureFieldCandidate candidate in candidates.OrderBy(item => item.Name == "Signature1" ? 0 : 1))
+                if (nameCounts[candidate.Name] == 1
+                    && IsPreparedSignatureField(document, candidate))
+                    return candidate.Name;
+        }
+
+        for (int index = 1; ; index++)
+        {
+            string candidate = "Signature" + index.ToString(CultureInfo.InvariantCulture);
+            if (!names.Contains(candidate)) return candidate;
+        }
+    }
+
     /// <summary>Creates an incremental detached signature using caller-supplied CMS generation.</summary>
     public static byte[] Sign(
         PdfDocument document,
@@ -44,8 +80,26 @@ public static class PdfDetachedSignatureWriter
         ArgumentNullException.ThrowIfNull(createDetachedCms);
         options ??= new PdfSignatureOptions();
         ValidateOptions(options);
-
         PdfPageTree tree = PdfPageTree.Read(document);
+        bool finalizeAppearances = tree.Catalog.TryGetValue(AcroFormName, out PdfObject? appearanceFormValue)
+            && Resolve(document, appearanceFormValue) is PdfDictionary appearanceForm
+            && appearanceForm.TryGetValue(Name("NeedAppearances"), out PdfObject? requestedValue)
+            && Resolve(document, requestedValue) is PdfBoolean { Value: true };
+        if (finalizeAppearances
+            && (ReadCertificationPermission(document).HasValue || HasSignedSignatureField(document, tree)))
+            throw new InvalidOperationException(
+                "Form appearances must be finalized before adding another signature.");
+        if (options.RequestTimestamp)
+        {
+            // The token covers the finished signature value, so it is requested after the CMS
+            // callback returns and before the reserved placeholder is filled.
+            Func<ReadOnlyMemory<byte>, byte[]> sendRequest = options.TimestampTransport
+                ?? PdfTimestampAuthority.HttpTransport(new Uri(options.TimestampServerUrl!));
+            Func<ReadOnlyMemory<byte>, byte[]> signWithoutTimestamp = createDetachedCms;
+            createDetachedCms = data => PdfTimestampAuthority.AddTimestamp(
+                signWithoutTimestamp(data), sendRequest);
+        }
+
         ExistingFormField? existingField = FindField(document, tree, options.FieldName);
         if (existingField is not null)
         {
@@ -89,7 +143,8 @@ public static class PdfDetachedSignatureWriter
         PdfDictionary? fieldMdpParameters = existingField is null
             ? null : ReadFieldMdpParameters(document, existingField);
 
-        var update = new PdfIncrementalUpdateBuilder(document);
+        var update = new PdfIncrementalUpdateBuilder(document, permissionsCheckedByCaller: true);
+        if (finalizeAppearances) new PdfPageRenderer(document).PersistRequestedFormAppearances(update);
         PdfIndirectReference? appearanceReference = options.VisibleAppearance is null
             ? null : update.AddObject(BuildVisibleAppearance(update, options.VisibleAppearance));
         PdfIndirectReference signatureReference = update.ReserveObject();
@@ -183,7 +238,7 @@ public static class PdfDetachedSignatureWriter
         byte[] prepared = update.Build(options.IncrementalWriteOptions
             ?? new PdfIncrementalUpdateWriteOptions
             {
-                CrossReferenceFormat = document.CrossReferences.Sections[0].IsStream
+                CrossReferenceFormat = document.CrossReferences.Sections[0].IsStream || update.RequiresCrossReferenceStream
                     ? PdfCrossReferenceFormat.Stream : PdfCrossReferenceFormat.Table
             });
         FillSignature(prepared, document.Source.Length,
@@ -290,7 +345,8 @@ public static class PdfDetachedSignatureWriter
         PdfDictionary replacement = ReplaceMany(form, new Dictionary<PdfName, PdfObject>
         {
             [FieldsName] = new PdfArray(fields.Append(fieldReference)),
-            [SignatureFlagsName] = new PdfInteger(signatureFlags | 3)
+            [SignatureFlagsName] = new PdfInteger(signatureFlags | 3),
+            [Name("NeedAppearances")] = new PdfBoolean(false)
         });
         if (formReference is not null)
         {
@@ -355,8 +411,18 @@ public static class PdfDetachedSignatureWriter
         }
     }
 
+    // A terminal signature field and its effective (inherited) field flags.
+    private sealed record SignatureFieldCandidate(string Name, PdfDictionary Dictionary, long Flags);
+
+    // An unsigned signature field that neither it nor a parent marks read-only.
+    private static bool IsPreparedSignatureField(PdfDocument document, SignatureFieldCandidate field) =>
+        (field.Flags & 1) == 0
+        && (!field.Dictionary.TryGetValue(Name("V"), out PdfObject? value)
+            || IsUnsignedValue(Resolve(document, value, "A signature field /V value")));
+
     private static ExistingFormField? FindField(
-        PdfDocument document, PdfPageTree tree, string fieldName)
+        PdfDocument document, PdfPageTree tree, string fieldName, ISet<string>? fieldNames = null,
+        List<SignatureFieldCandidate>? signatureFields = null)
     {
         if (!tree.Catalog.TryGetValue(AcroFormName, out PdfObject? formValue)) return null;
         PdfDictionary form = ResolveDictionary(document, formValue, "The catalog /AcroForm value");
@@ -366,10 +432,10 @@ public static class PdfDetachedSignatureWriter
         var visited = new HashSet<(int ObjectNumber, int Generation)>();
         int fieldCount = 0;
         ExistingFormField? match = null;
-        foreach (PdfObject value in fields) Visit(value, null, null, 0);
+        foreach (PdfObject value in fields) Visit(value, null, null, 0, 0);
         return match;
 
-        void Visit(PdfObject value, string? parentName, PdfName? inheritedType, int depth)
+        void Visit(PdfObject value, string? parentName, PdfName? inheritedType, long inheritedFlags, int depth)
         {
             if (depth >= PdfObjectWriter.MaximumNestingDepth)
                 throw new InvalidOperationException("The AcroForm field tree is too deeply nested.");
@@ -405,7 +471,11 @@ public static class PdfDetachedSignatureWriter
                 fullName = string.IsNullOrEmpty(parentName)
                     ? partialName : $"{parentName}.{partialName}";
             }
-            if (definesName && fullName == fieldName)
+            if (definesName && fullName is not null) fieldNames?.Add(fullName);
+            long flags = field.TryGetValue(Name("Ff"), out PdfObject? flagsValue)
+                && Resolve(document, flagsValue) is PdfInteger { Value: var ownFlags } ? ownFlags : inheritedFlags;
+            if (definesName && fullName == fieldName
+                && (fieldNames is null || fieldType is not null))
             {
                 if (match is not null)
                     throw new InvalidOperationException(
@@ -414,11 +484,16 @@ public static class PdfDetachedSignatureWriter
                     ?? throw new InvalidOperationException(
                         $"The AcroForm field '{fieldName}' has no field type."));
             }
-            if (field.TryGetValue(KidsName, out PdfObject? kidsValue))
-            {
-                PdfArray kids = ResolveArray(document, kidsValue, "An AcroForm field /Kids value");
-                foreach (PdfObject kid in kids) Visit(kid, fullName, fieldType, depth + 1);
-            }
+            PdfArray? kids = field.TryGetValue(KidsName, out PdfObject? kidsValue)
+                ? ResolveArray(document, kidsValue, "An AcroForm field /Kids value") : null;
+            // Only a terminal field (whose kids, if any, are widgets without names) can be signed.
+            if (signatureFields is not null && definesName && fullName is not null
+                && fieldType is not null && fieldType.Equals(Name("Sig"))
+                && (kids is null || !kids.Any(kid => Resolve(document, kid) is PdfDictionary child
+                    && child.ContainsKey(FieldNameName))))
+                signatureFields.Add(new SignatureFieldCandidate(fullName, field, flags));
+            if (kids is not null)
+                foreach (PdfObject kid in kids) Visit(kid, fullName, fieldType, flags, depth + 1);
             if (reference is not null)
                 active.Remove((reference.ObjectNumber, reference.Generation));
         }
@@ -1154,7 +1229,8 @@ public static class PdfDetachedSignatureWriter
                     "The AcroForm /SigFlags value is not a non-negative integer.");
         PdfDictionary replacement = ReplaceMany(form, new Dictionary<PdfName, PdfObject>
         {
-            [SignatureFlagsName] = new PdfInteger(flags | 3)
+            [SignatureFlagsName] = new PdfInteger(flags | 3),
+            [Name("NeedAppearances")] = new PdfBoolean(false)
         });
         if (formReference is not null)
         {
@@ -1377,7 +1453,8 @@ public static class PdfDetachedSignatureWriter
                     "The AcroForm /SigFlags value is not a non-negative integer.");
         return ReplaceMany(form, new Dictionary<PdfName, PdfObject>
         {
-            [SignatureFlagsName] = new PdfInteger(flags | 3)
+            [SignatureFlagsName] = new PdfInteger(flags | 3),
+            [Name("NeedAppearances")] = new PdfBoolean(false)
         });
     }
 
@@ -1647,6 +1724,14 @@ public static class PdfDetachedSignatureWriter
     {
         if (string.IsNullOrWhiteSpace(options.FieldName))
             throw new ArgumentException("A signature field name must be non-empty.", nameof(options));
+        if (options.RequestTimestamp && options.TimestampTransport is null)
+        {
+            if (!Uri.TryCreate(options.TimestampServerUrl, UriKind.Absolute, out Uri? server))
+                throw new ArgumentException(
+                    "A requested timestamp needs an absolute timestamp-server URL or a transport.",
+                    nameof(options));
+            PdfTimestampAuthority.ValidateServer(server);
+        }
         if (options.ReservedSignatureSize is <= 0 or > MaximumReservedSignatureSize)
             throw new ArgumentOutOfRangeException(nameof(options),
                 $"The reserved signature size must be between 1 and {MaximumReservedSignatureSize} bytes.");
@@ -1683,7 +1768,7 @@ public static class PdfDetachedSignatureWriter
     {
         string[] lines = appearance.Text.Replace("\r\n", "\n", StringComparison.Ordinal)
             .Replace('\r', '\n').Split('\n');
-        // Helvetica only has Latin-1, so with a supplied font every line becomes 2-byte codes of
+        // Fork: Helvetica only has Latin-1, so with a supplied font every line becomes 2-byte codes of
         // an embedded subset; Chinese text used to be written as question marks.
         EmbeddedFontUsage? usage = appearance.Font is { } embedded
             ? new EmbeddedFontUsage(embedded, Name("F1")) : null;
