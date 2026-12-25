@@ -208,7 +208,7 @@ fork 自有 commit：`f2bc1a7` CJK 與 Edge 相容、`781558a` 發佈 workflow�
 | `Signing/PdfDetachedSignatureWriter.cs`、`Signing/PdfSignatureOptions.cs` | 可見簽章的文字可指定內嵌字型，中文不會變成問號 | `SignatureAppearanceFontTests` |
 | `Authoring/PdfEmbeddedTrueTypeFontFactory.cs` | 字型有用到自訂編碼對照表時，依內容命名，避免 Adobe Reader 顯示方框 | `EncodingMapNameTests`，另改原專案 `PdfEmbeddedTrueTypeFontFactoryTests` 的一個斷言 |
 | `Documents/PdfFormWidgetReader.cs` | 表單對齊 `/Q` 格式錯誤時當作靠左或取最接近的值，不讓整頁欄位失敗 | `FormAlignmentTests` |
-| `Documents/PdfContentRedaction.cs` (`IsOutlineAroundRegions`) | 塗黑時，只描邊的外框或格線如果沒有線條碰到塗黑範圍就保留，不必整頁轉成影像。ux.12 之後加入 | `RedactionOutlineTests`，另從原專案 `PdfContentRedactionTests.DetailInTheFillOrAtAnEdgeStillAsks` 移除 3 個外框案例 |
+| `Documents/PdfContentRedaction.cs` (`IsOutlineAroundRegions`) | 塗黑時，只描邊的外框或格線如果沒有線條碰到塗黑範圍就保留，不必整頁轉成影像。於 1.8.91-office-ux.13 加入 | `RedactionOutlineTests`，另從原專案 `PdfContentRedactionTests.DetailInTheFillOrAtAnEdgeStillAsks` 移除 3 個外框案例 |
 
 `TaiwanCalendarDateTests` 沒有對應的修改，只確認民國曆設定下日期仍以西元寫入。
 

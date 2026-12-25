@@ -1,6 +1,6 @@
 # KillerPDF 辦公文件微調版
 
-版本：1.8.91-office-ux.12 (檔案版本 1.8.91.0)，以原專案 KillerPDF 1.8.91 為基礎，PDF 引擎為原專案 v2.0.1。Windows x64／.NET 10。
+版本：1.8.91-office-ux.13 (檔案版本 1.8.91.0)，以原專案 KillerPDF 1.8.91 為基礎，PDF 引擎為原專案 v2.0.1。Windows x64／.NET 10。
 
 ## 安裝與執行
 
